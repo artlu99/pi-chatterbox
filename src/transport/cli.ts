@@ -12,7 +12,7 @@ export class CliTransport implements Transport {
 	async start(onMessage: (msg: InboundMessage) => Promise<void>, onEnd?: () => void): Promise<void> {
 		this.onMessage = onMessage;
 		this.rl = readline.createInterface({ input: process.stdin, terminal: true });
-		console.log("durable-agent CLI — type a message; /prompt shows the persona and system prompt, /memory what it remembers; Ctrl+C to exit");
+		console.log("pi-chatterbox CLI — type a message; /prompt shows the persona and system prompt, /memory what it remembers; Ctrl+C to exit");
 		let counter = 0;
 		this.rl.on("line", (line) => {
 			const text = line.trim();

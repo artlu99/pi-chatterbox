@@ -1,4 +1,4 @@
-# durable-agent
+# pi-chatterbox
 
 A personal agent harness on two Earendil "Pi" building blocks:
 

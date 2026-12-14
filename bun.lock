@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "durable-agent",
+      "name": "pi-chatterbox",
       "dependencies": {
         "@earendil-works/chord": "^1.10.0",
         "@earendil-works/pi-ai": "^1.10.0",
