@@ -28,4 +28,17 @@ export interface Transport {
 	/** Push a message into a chat. Long answers may be called multiple times per run. */
 	send(chatId: string, text: string): Promise<void>;
 	stop(): Promise<void>;
+	/**
+	 * Attach a voice reply to a chat. Optional: channels without audio omit it, and callers
+	 * must cope with that (the text reply is the source of truth, never the audio).
+	 */
+	sendVoice?(chatId: string, audio: VoiceAudio): Promise<void>;
+}
+
+/** An audio attachment for a voice reply. */
+export interface VoiceAudio {
+	/** Raw audio bytes (WAV from the TTS service; transports convert as their channel needs). */
+	data: Uint8Array;
+	mimeType: string;
+	name: string;
 }

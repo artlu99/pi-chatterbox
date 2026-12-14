@@ -3,10 +3,12 @@ import {
 	DiscordjsErrorCodes,
 	Events,
 	GatewayIntentBits,
+	MessageFlags,
 	PermissionsBitField,
 	type Message,
 } from "discord.js";
-import type { InboundMessage, Transport } from "./types.js";
+import { wavDuration, wavToOpusOgg } from "../audio.js";
+import type { InboundMessage, Transport, VoiceAudio } from "./types.js";
 
 /** Discord rejects message content longer than this many characters. */
 export const DISCORD_MAX_LENGTH = 2000;
@@ -199,6 +201,34 @@ export class DiscordTransport implements Transport {
 		// `isTextBased()` alone still admits group DMs, which have no `send` in discord.js's types.
 		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
 		for (const part of chunk(text)) await channel.send({ content: part });
+	}
+
+	/**
+	 * Voice reply: the TTS service's WAV → OGG/Opus (ffmpeg) → a Discord voice message.
+	 * Without ffmpeg the plain WAV is attached as a regular file instead (it plays, minus the bubble).
+	 */
+	async sendVoice(chatId: string, audio: VoiceAudio): Promise<void> {
+		const channel = await this.client.channels.fetch(chatId);
+		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
+		const duration = wavDuration(audio.data);
+		try {
+			const ogg = await wavToOpusOgg(audio.data);
+			await channel.send({
+				flags: [MessageFlags.IsVoiceMessage],
+				files: [
+					{
+						attachment: Buffer.from(ogg),
+						name: "voice-message.ogg",
+						description: "Voice reply",
+						...(duration !== undefined ? { duration } : {}),
+					},
+				],
+			});
+			return;
+		} catch (error) {
+			console.error("[discord] voice conversion failed, sending the WAV as a file:", error instanceof Error ? error.message : error);
+		}
+		await channel.send({ files: [{ attachment: Buffer.from(audio.data), name: audio.name }] });
 	}
 
 	async stop(): Promise<void> {

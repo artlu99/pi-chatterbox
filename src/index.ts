@@ -2,6 +2,7 @@ import path from "node:path";
 import { loadEnvFile } from "./env.js";
 import { resolveCompactorReasoning, resolveCompactorSpec, resolveModelSpec } from "./model.js";
 import { Agent } from "./agent.js";
+import { PocketTts } from "./tts.js";
 import { Persona } from "./persona.js";
 import type { InboundMessage, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
@@ -40,6 +41,9 @@ async function main(): Promise<void> {
 
 	// First, so a bad channel configuration fails before the profile database is opened.
 	const transport = await createTransport();
+	// Voice replies are on only when POCKET_TTS_URL is set (a running `pocket-tts serve`).
+	const tts = PocketTts.fromEnv();
+	if (tts) console.log(`voice replies: on → ${tts.url}${tts.voice ? `, voice "${tts.voice}"` : ", default voice"}`);
 
 	const agent = await Agent.open({
 		profile: PROFILE,
@@ -48,7 +52,7 @@ async function main(): Promise<void> {
 		compactor,
 		compactorReasoning: resolveCompactorReasoning(),
 		instructions: process.env.SYSTEM_PROMPT, // optional; the persona files are the default
-		turnContext: transport.context,
+		turnContext: [transport.context, tts?.context].filter(Boolean).join(" "),
 		persona: new Persona(PERSONA_DIR),
 		settleMs: Number(process.env.OPTCHAT_SETTLE_MS) || 10_000,
 		search: process.env.OPTCHAT_SEARCH === "1",
@@ -83,6 +87,15 @@ async function main(): Promise<void> {
 		try {
 			const answer = await agent.ask(msg.text, requestId);
 			await transport.send(msg.chatId, answer);
+			if (tts) {
+				// The text reply already went out; a voice problem must not become an error message.
+				try {
+					const audio = await tts.speak(answer);
+					if (audio) await transport.sendVoice?.(msg.chatId, audio);
+				} catch (error) {
+					console.error("[tts] voice reply failed:", error);
+				}
+			}
 		} catch (err) {
 			console.error("[agent] failed:", err);
 			await transport.send(msg.chatId, `error: ${err instanceof Error ? err.message : String(err)}`);

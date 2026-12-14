@@ -44,5 +44,17 @@ export class TelegramTransport implements Transport {
 		await new Telegraf(this.token).telegram.sendMessage(chatId, text.slice(0, 4096));
 	}
 
+	/**
+	 * Untested (the whole template is): converts the WAV to OGG/Opus (ffmpeg on the PATH) and
+	 * sends it as a voice note, which Telegram renders with a waveform.
+	 */
+	async sendVoice(chatId: string, audio: import("./types.js").VoiceAudio): Promise<void> {
+		if (!this.token) throw new Error("TelegramTransport: set TELEGRAM_BOT_TOKEN and `bun add telegraf`");
+		const { wavToOpusOgg } = await import("../audio.js");
+		const ogg = await wavToOpusOgg(audio.data);
+		const { Telegraf } = await import("telegraf");
+		await new Telegraf(this.token).telegram.sendVoice(chatId, { source: Buffer.from(ogg), filename: "voice-message.ogg" });
+	}
+
 	async stop(): Promise<void> {}
 }

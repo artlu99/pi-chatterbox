@@ -47,6 +47,22 @@ export class SlackTransport implements Transport {
 		await this.client.chat.postMessage({ channel: chatId, text });
 	}
 
+	/**
+	 * Untested (the whole template is): uploads OGG/Opus, which Slack gives an audio player.
+	 * Slack has no voice-bubble styling, so this is a file upload, not a voice note.
+	 */
+	async sendVoice(chatId: string, audio: import("./types.js").VoiceAudio): Promise<void> {
+		const { wavToOpusOgg } = await import("../audio.js");
+		const ogg = await wavToOpusOgg(audio.data);
+		if (!this.client) throw new Error("SlackTransport: start() first");
+		await this.client.filesUploadV2({
+			channel_id: chatId,
+			file: Buffer.from(ogg),
+			filename: "voice-message.ogg",
+			title: "Voice reply",
+		});
+	}
+
 	async stop(): Promise<void> {
 		this.client = null;
 	}

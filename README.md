@@ -46,6 +46,8 @@ src/
 ├── persona.ts             # SOUL.md / IDENTITY.md / ROLE.md as the leading prompt sections
 ├── model.ts               # MODEL / COMPACTOR_MODEL resolution + key diagnostics
 ├── providers.ts           # the model registry: Z.ai's Coding Plan over the Anthropic protocol, no OpenAI or Anthropic (+ providers.test.ts)
+├── tts.ts                 # PocketTTS client: voice replies (+ tts.test.ts)
+├── audio.ts               # WAV duration + ffmpeg WAV → OGG/Opus (+ audio.test.ts)
 ├── env.ts                 # tiny .env loader
 └── transport/
     ├── types.ts           # the Transport seam (InboundMessage / start / send / stop)
@@ -107,6 +109,20 @@ No privileged intents are needed for that. To have it answer **every** message i
 
 Replies longer than 2000 characters are split at paragraph, line or word boundaries, and a "typing" indicator shows while the agent works. The model is told it is answering on Discord and that replies render Markdown.
 
+## Voice replies (PocketTTS)
+
+Point `POCKET_TTS_URL` at a running [PocketTTS](https://github.com/kyutai-labs/pocket-tts) (`pocket-tts serve`, Kyutai's CPU-only TTS) and every text reply is followed by a **voice message**: the reply text is cleaned of Markdown, sent to `POST /tts`, and the returned WAV becomes an OGG/Opus voice bubble on Discord (`ffmpeg` converts; install it on the VPS). Without ffmpeg, the WAV is attached as a plain file instead. The text reply is always the source of truth — audio failures are logged, never reported as errors.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `POCKET_TTS_URL` | unset (voice off) | Base URL of `pocket-tts serve`, e.g. `http://localhost:8000`. Set it to turn voice on. |
+| `TTS_VOICE` | the service's default | A built-in voice name (`alba`, `marius`, …) or an http(s)/hf:// URL for cloning |
+| `VOICE_MAX_CHARS` | no limit | Replies longer than this are not spoken |
+
+PocketTTS itself is best run as its own service on the same machine — `uvx pocket-tts serve` (Python) or the standalone Rust binary from its releases (no Python, needs AVX2), kept on localhost. It loads the model once and streams WAV as it generates (~200 ms to the first chunk, faster than real time on a CPU).
+
+Discord's voice bubble rendering is untested against a live bot; the audio path is verified against a real PocketTTS service (see Verified).
+
 ## Models and providers
 
 The default is Z.ai's **GLM Coding Plan**, reached through Z.ai's Anthropic-compatible endpoint with pi-ai's Anthropic adapter (`src/providers.ts`).
@@ -138,6 +154,7 @@ OpenAI and Anthropic are removed from the registry. pi-ai's other built-in provi
 | `SYSTEM_PROMPT` | none | Extra instructions, rendered after the persona and the memory docs |
 | `DISCORD_*` | — | See [Discord](#discord) |
 | `MODEL`, `COMPACTOR_MODEL`, `ZAI_*` | — | See [Models and providers](#models-and-providers) |
+| `POCKET_TTS_URL`, `TTS_VOICE`, `VOICE_MAX_CHARS` | — | See [Voice replies](#voice-replies-pockettts) |
 
 `MODEL`/`SYSTEM_PROMPT` are re-applied to an existing profile on every start (an unset `SYSTEM_PROMPT` clears it), so changing them in `.env` takes effect. `MODEL` and `COMPACTOR_MODEL` are checked at boot against what their provider serves; the error lists them.
 
