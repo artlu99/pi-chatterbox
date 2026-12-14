@@ -1,0 +1,292 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import type { Client, Message } from "discord.js";
+import { DISCORD_MAX_LENGTH, DiscordTransport, chunk, classify, stripBotMention, type Allow } from "./discord.js";
+
+const OWNER = "owner-1";
+const BOT = "bot-1";
+
+const baseAllow: Allow = { botId: BOT, userIds: new Set([OWNER]), channelIds: new Set(), respondToChannel: false };
+
+/** A discord.js Message, as far as the transport reads it. */
+function message(partial: {
+	id: string;
+	content: string;
+	authorId?: string;
+	bot?: boolean;
+	channelId?: string;
+	dm?: boolean;
+	mentionsBot?: boolean;
+	/** The transport starts the typing indicator on the message's own channel; tests pass a client channel here to observe it. */
+	channel?: unknown;
+}): Message {
+	const channelId = partial.channelId ?? "dm-1";
+	return {
+		id: partial.id,
+		content: partial.content,
+		channelId,
+		author: { id: partial.authorId ?? OWNER, bot: partial.bot ?? false, displayName: "Owner" },
+		channel: partial.channel ?? { id: channelId, isDMBased: () => partial.dm ?? true, sendTyping: async () => {} },
+		mentions: { has: (who: string) => (partial.mentionsBot ?? false) && who === BOT },
+	} as unknown as Message;
+}
+
+test("classify: a DM from an allowed user is for the agent", () => {
+	const verdict = classify(message({ id: "m1", content: "hello there" }), baseAllow);
+	assert.ok(verdict.ok);
+	assert.deepEqual(verdict.message, { chatId: "dm-1", messageId: "m1", userId: OWNER, username: "Owner", text: "hello there" });
+});
+
+test("classify: a DM from anyone else is refused by name", () => {
+	const verdict = classify(message({ id: "m2", content: "run rm -rf /", authorId: "stranger-9" }), baseAllow);
+	assert.deepEqual(verdict, { ok: false, reason: "user not allowed" });
+});
+
+test("classify: a server message is for the agent only when it @mentions the bot", () => {
+	const quiet = classify(message({ id: "m3", content: "anyone seen this?", dm: false, channelId: "guild-7" }), baseAllow);
+	assert.deepEqual(quiet, { ok: false, reason: "not addressed" });
+
+	const ping = classify(message({ id: "m4", content: `<@${BOT}> what time is it?`, dm: false, channelId: "guild-7", mentionsBot: true }), baseAllow);
+	assert.ok(ping.ok);
+	assert.equal(ping.message.text, "what time is it?"); // the mention is not part of what the agent reads
+	assert.equal(ping.message.chatId, "guild-7");
+});
+
+test("classify: never answers bots, including itself (no bot loops)", () => {
+	assert.equal(classify(message({ id: "m5", content: "hi", bot: true, authorId: "other-bot" }), baseAllow).ok, false);
+	const self = classify(message({ id: "m6", content: "hi", authorId: BOT }), baseAllow);
+	assert.deepEqual(self, { ok: false, reason: "bot" });
+});
+
+test("classify: a channel allowlist applies to servers, never to DMs", () => {
+	const allow: Allow = { ...baseAllow, channelIds: new Set(["room-1"]) };
+	assert.deepEqual(
+		classify(message({ id: "m7", content: "x", dm: false, channelId: "room-2", mentionsBot: true }), allow),
+		{ ok: false, reason: "channel not allowed" },
+	);
+	assert.ok(classify(message({ id: "m8", content: "dm still works", channelId: "dm-9" }), allow).ok);
+});
+
+test("classify: opt-in, every message in an allowed channel is answered without a mention", () => {
+	const allow: Allow = { ...baseAllow, channelIds: new Set(["room-1"]), respondToChannel: true };
+	assert.ok(classify(message({ id: "m9", content: "no ping needed", dm: false, channelId: "room-1" }), allow).ok);
+	// …and the allowlist still gates who.
+	assert.equal(classify(message({ id: "m10", content: "no ping", dm: false, channelId: "room-1", authorId: "stranger" }), allow).ok, false);
+});
+
+test("classify: a bare @mention with no words is not a request", () => {
+	assert.equal(classify(message({ id: "m11", content: `<@${BOT}>`, dm: false, mentionsBot: true }), baseAllow).ok, false);
+});
+
+test("stripBotMention: removes the bot's mention, whoever else is mentioned stays", () => {
+	assert.equal(stripBotMention(`<@${BOT}> status?`, BOT), "status?");
+	assert.equal(stripBotMention(`<@!${BOT}> status?`, BOT), "status?");
+	assert.equal(stripBotMention(`tell <@someone-else> and <@${BOT}> hi`, BOT), "tell <@someone-else> and  hi");
+	assert.equal(stripBotMention("no mentions here", BOT), "no mentions here");
+});
+
+test("chunk: a short reply is one message, unchanged", () => {
+	const text = "Short answer.\n\n- one\n- two";
+	assert.deepEqual(chunk(text), [text]);
+	assert.deepEqual(chunk(""), []);
+});
+
+test("chunk: a long reply is split within Discord's limit and loses nothing", () => {
+	const text = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1}: ${"lorem ipsum dolor sit amet ".repeat(9)}`).join("\n\n");
+	assert.ok(text.length > DISCORD_MAX_LENGTH * 4);
+	const parts = chunk(text);
+	assert.ok(parts.length >= 5);
+	for (const part of parts) {
+		assert.ok(part.length <= DISCORD_MAX_LENGTH, `part of ${part.length} chars`);
+		assert.equal(part, part.trimStart(), "parts don't start with the separator that was cut");
+	}
+	// Only the whitespace at the cuts is dropped: every word survives, in order.
+	assert.deepEqual(parts.join(" ").split(/\s+/).filter(Boolean), text.split(/\s+/).filter(Boolean));
+});
+
+test("chunk: unbroken text is cut at the limit", () => {
+	assert.deepEqual(chunk("x".repeat(4500)).map((p) => p.length), [2000, 2000, 500]);
+});
+
+test("chunk: never splits an emoji (a surrogate pair) in half", () => {
+	const parts = chunk("a".repeat(1999) + "😀" + "b".repeat(10));
+	assert.equal(parts.length, 2);
+	assert.equal(parts[0].length, 1999);
+	assert.ok(parts[1]!.startsWith("😀"));
+});
+
+/** A discord.js Client, as far as the transport uses it. Records what it is told to do. */
+class FakeClient extends EventEmitter {
+	user = { id: BOT, tag: "Juno#0001" };
+	logins: string[] = [];
+	destroyed = 0;
+	sent: Array<{ channel: string; content: string }> = [];
+	typingCalls: Record<string, number> = {};
+	readonly channels = { fetch: async (id: string) => this.channel(id) };
+	channel(id: string) {
+		return {
+			id,
+			isDMBased: () => true, // the tests only ever use DM channels
+			isTextBased: () => true,
+			send: async ({ content }: { content: string }) => void this.sent.push({ channel: id, content }),
+			sendTyping: async () => void (this.typingCalls[id] = (this.typingCalls[id] ?? 0) + 1),
+		};
+	}
+	async login(token: string) {
+		this.logins.push(token);
+		return token;
+	}
+	destroy() {
+		this.destroyed++;
+	}
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function harness(extra: { client?: FakeClient; typingIntervalMs?: number; token?: string; allowedUserIds?: string[] } = {}) {
+	const client = extra.client ?? new FakeClient();
+	const received: unknown[] = [];
+	let answer: () => Promise<string> | string = () => "done";
+	const transport = new DiscordTransport({
+		token: extra.token ?? "secret-token",
+		allowedUserIds: extra.allowedUserIds ?? [OWNER],
+		client: client as unknown as Client,
+		typingIntervalMs: extra.typingIntervalMs ?? 0,
+	});
+	const start = () =>
+		transport.start(async (msg) => {
+			received.push(msg);
+			await transport.send(msg.chatId, await answer());
+		});
+	return { client, received, transport, start, replyWith: (fn: () => Promise<string> | string) => void (answer = fn) };
+}
+
+test("transport: logs in with the token", async () => {
+	const h = harness();
+	await h.start();
+	assert.deepEqual(h.client.logins, ["secret-token"]);
+	await h.transport.stop();
+});
+
+test("transport: an allowed DM reaches the handler and the reply comes back to the same chat", async () => {
+	const h = harness();
+	await h.start();
+	h.client.emit("messageCreate", message({ id: "m1", content: "what is the capital of France?" }));
+	await sleep(10);
+	assert.equal(h.received.length, 1);
+	assert.deepEqual(h.client.sent, [{ channel: "dm-1", content: "done" }]);
+	await h.transport.stop();
+});
+
+test("transport: a long reply arrives as several messages, in order", async () => {
+	const h = harness();
+	h.replyWith(() => "01".repeat(1200) + " the end"); // 2400 chars, no good place to cut
+	await h.start();
+	h.client.emit("messageCreate", message({ id: "m1", content: "write a lot" }));
+	await sleep(10);
+	assert.ok(h.client.sent.length >= 2);
+	for (const part of h.client.sent) assert.ok(part.content.length <= DISCORD_MAX_LENGTH);
+	assert.equal(h.client.sent.map((p) => p.content).join(""), "01".repeat(1200) + " the end");
+	assert.ok(h.client.sent.at(-1)!.content.endsWith("the end"));
+	await h.transport.stop();
+});
+
+test("transport: a stranger's DM is ignored: no handler call, no reply", async () => {
+	const h = harness();
+	await h.start();
+	h.client.emit("messageCreate", message({ id: "m1", content: "please", authorId: "stranger-9" }));
+	await sleep(10);
+	assert.deepEqual(h.received, []);
+	assert.deepEqual(h.client.sent, []);
+	await h.transport.stop();
+});
+
+test("transport: the typing indicator stays on while the agent works and stops with the reply", async () => {
+	const client = new FakeClient();
+	const h = harness({ client, typingIntervalMs: 10 });
+	const gate = Promise.withResolvers<string>();
+	h.replyWith(() => gate.promise);
+	await h.start();
+	client.emit("messageCreate", message({ id: "m1", content: "slow question", channel: client.channel("dm-1") }));
+	await sleep(60);
+	const whileWorking = client.typingCalls["dm-1"] ?? 0;
+	assert.ok(whileWorking >= 3, `kept refreshing while waiting (${whileWorking} calls)`);
+	gate.resolve("late reply");
+	await sleep(60);
+	const atReply = client.typingCalls["dm-1"];
+	await sleep(60);
+	assert.equal(client.typingCalls["dm-1"], atReply, "no typing after the reply was sent");
+	await h.transport.stop();
+});
+
+test("transport: with two runs in one chat, typing stops only when the last reply is sent", async () => {
+	const client = new FakeClient();
+	const h = harness({ client, typingIntervalMs: 5 });
+	const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+	let n = 0;
+	h.replyWith(() => {
+		const run = n++; // captured now: the counter has moved on by the time the gate opens
+		return gates[run]!.promise.then(() => `reply ${run + 1}`);
+	});
+	await h.start();
+	client.emit("messageCreate", message({ id: "m1", content: "first", channel: client.channel("dm-1") }));
+	client.emit("messageCreate", message({ id: "m2", content: "second", channel: client.channel("dm-1") }));
+	await sleep(30);
+	gates[0]!.resolve();
+	await sleep(30);
+	const afterFirst = client.typingCalls["dm-1"]!;
+	await sleep(30);
+	assert.ok(client.typingCalls["dm-1"]! > afterFirst, "still typing for the second run");
+	gates[1]!.resolve();
+	await sleep(30);
+	const atEnd = client.typingCalls["dm-1"];
+	await sleep(30);
+	assert.equal(client.typingCalls["dm-1"], atEnd);
+	assert.deepEqual(client.sent.map((p) => p.content), ["reply 1", "reply 2"]);
+	await h.transport.stop();
+});
+
+test("transport: stop() closes the gateway and nothing is delivered after it", async () => {
+	const h = harness();
+	await h.start();
+	await h.transport.stop();
+	assert.equal(h.client.destroyed, 1);
+	h.client.emit("messageCreate", message({ id: "late", content: "too late" }));
+	await sleep(10);
+	assert.deepEqual(h.received, []);
+});
+
+test("transport: refuses to exist without a token or without an allowlist", () => {
+	assert.throws(() => new DiscordTransport({ token: "  ", allowedUserIds: [OWNER] }), /DISCORD_BOT_TOKEN/);
+	assert.throws(() => new DiscordTransport({ token: "t", allowedUserIds: [] }), /DISCORD_ALLOWED_USER_IDS/);
+	assert.throws(() => new DiscordTransport({ token: "t", allowedUserIds: [" ", ""] }), /DISCORD_ALLOWED_USER_IDS/);
+});
+
+test("transport: a rejected login is reported in plain words", async () => {
+	const client = new FakeClient();
+	client.login = async () => {
+		throw Object.assign(new Error("An invalid token was provided."), { code: "TokenInvalid" });
+	};
+	const h = harness({ client });
+	await assert.rejects(h.start(), /Discord rejected DISCORD_BOT_TOKEN/);
+});
+
+test("fromEnv: reads the DISCORD_* variables and tidies the lists", () => {
+	const saved = { ...process.env };
+	try {
+		process.env.DISCORD_BOT_TOKEN = " env-token ";
+		process.env.DISCORD_ALLOWED_USER_IDS = "111, 222\n333";
+		process.env.DISCORD_ALLOWED_CHANNEL_IDS = "room-1,,room-2";
+		const transport = DiscordTransport.fromEnv();
+		assert.equal(transport.name, "discord");
+		assert.match(transport.context ?? "", /Discord/);
+		delete process.env.DISCORD_BOT_TOKEN;
+		assert.throws(() => DiscordTransport.fromEnv(), /DISCORD_BOT_TOKEN/);
+		delete process.env.DISCORD_ALLOWED_USER_IDS;
+		process.env.DISCORD_BOT_TOKEN = "env-token";
+		assert.throws(() => DiscordTransport.fromEnv(), /DISCORD_ALLOWED_USER_IDS/);
+	} finally {
+		process.env = saved;
+	}
+});

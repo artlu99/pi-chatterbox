@@ -1,0 +1,313 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { AssistantEntry, Harness, ResetEntry, createRegistry, type AgentChange, type Conversation } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { isRetryableAssistantError, type Api, type Model, type ThinkingLevel } from "@earendil-works/pi-ai";
+import { createCompressor, openMemory, type Memory } from "pi-optchat/core";
+import { optchat, SqliteStore, type Read } from "pi-optchat/durable";
+import { Persona, type PersonaLayer } from "./persona.js";
+import { createAppModels } from "./providers.js";
+
+const ctx: Context = BACKGROUND_CONTEXT;
+
+/** Prefix of the prompt section keys that come from persona files (see `Persona.extension()`). */
+const PERSONA_KEY = "persona/";
+
+export interface ModelSpec {
+	provider: string;
+	modelId: string;
+}
+
+export interface AgentOptions {
+	/** Profile name: its own database, memory and instructions (like OptChat's `work` / `personal`). */
+	profile: string;
+	dataDir: string;
+	/** Main model for the root conversation. */
+	model: ModelSpec;
+	/** Model that writes OptChat's summary lines; defaults to the main model. */
+	compactor?: ModelSpec;
+	/** Compactor thinking level; defaults to "medium" (Pi's default). */
+	compactorReasoning?: ThinkingLevel;
+	/** The three persona layers (SOUL.md, IDENTITY.md, ROLE.md) that lead the prompt. */
+	persona: Persona;
+	/** Extra instructions, rendered after every section (so after the persona and the tool and memory docs). Unset means none. */
+	instructions?: string;
+	/** What the model should know about the channel it answers on (`Transport.context`): how replies render, how long they may be. */
+	turnContext?: string;
+	/** Offer the `search` tool over original messages (off by default, as in the recipe). */
+	search?: boolean;
+	/** How long shutdown waits for pending summaries before giving up (they resume next start). */
+	settleMs?: number;
+}
+
+/** Text of an assistant entry, joining its text blocks. */
+function answerText(entry: { model?: unknown[] } | undefined): string {
+	const msg = entry?.model?.[0] as { content?: unknown } | undefined;
+	const content = msg?.content;
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.filter((b): b is { type: "text"; text: string } => (b as { type?: string } | null)?.type === "text")
+			.map((b) => b.text)
+			.join("")
+			.trim();
+	}
+	return "(empty answer)";
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const indent = (text: string): string => text.split("\n").map((line) => `     ${line}`).join("\n");
+
+interface ResolvedModels {
+	readonly models: ReturnType<typeof createAppModels>;
+	/** The model that writes OptChat's summary lines. */
+	readonly compactor: Model<Api>;
+}
+
+/**
+ * The model registry, with MODEL and COMPACTOR_MODEL checked against what their providers
+ * serve. Done before anything is opened or written, and naming what the provider does list:
+ * a model it doesn't would otherwise fail at the first request with a provider error.
+ */
+function resolveModels(opts: AgentOptions): ResolvedModels {
+	const models = createAppModels(); // pi-ai's built-ins, minus OpenAI, Anthropic swapped for Z.ai's adapter
+
+	const provider = models.getProvider(opts.model.provider);
+	if (!provider) {
+		throw new Error(`No provider "${opts.model.provider}" for MODEL. Known: ${models.getProviders().map((p) => p.id).join(", ")}`);
+	}
+	const mainModel = models.getModel(opts.model.provider, opts.model.modelId) as Model<Api> | undefined;
+	if (!mainModel) {
+		throw new Error(`${provider.name} does not list ${opts.model.modelId}. It serves: ${provider.getModels().map((m) => m.id).join(", ")}`);
+	}
+	// The endpoint that will answer is worth seeing: on Z.ai it decides protocol and billing.
+	console.log(`model ${opts.model.provider}/${opts.model.modelId} → ${provider.baseUrl ?? "(the provider's default endpoint)"}`);
+
+	const compactorSpec = opts.compactor ?? opts.model;
+	const compactor = (compactorSpec === opts.model ? mainModel : models.getModel(compactorSpec.provider, compactorSpec.modelId)) as Model<Api> | undefined;
+	if (!compactor) {
+		throw new Error(
+			`Compactor model ${compactorSpec.provider}/${compactorSpec.modelId} is not in this registry; ` +
+				`set COMPACTOR_MODEL to a model its provider serves`,
+		);
+	}
+	return { models, compactor };
+}
+
+/**
+ * The durable agent core: one profile, one SQLite database, one endless
+ * conversation.
+ *
+ * Pi Durable (`@earendil-works/pi-durable`) keeps the run: transcript, inbox,
+ * retries and crash recovery. OptChat (`pi-optchat/durable`) keeps the memory in
+ * the same database: every message is logged and folded into a summary tree, and
+ * each request is built from a bounded view of that tree instead of Pi's
+ * compaction (Victor Taelin's OptChat recipe).
+ */
+export class Agent {
+	readonly harness: Harness;
+	readonly profile: string;
+	private readonly root: Conversation;
+	private readonly memory: Memory;
+	private readonly persona: Persona;
+	private readonly detach: () => void;
+	private readonly settleMs: number;
+
+	private constructor(harness: Harness, root: Conversation, memory: Memory, detach: () => void, opts: AgentOptions) {
+		this.harness = harness;
+		this.profile = opts.profile;
+		this.root = root;
+		this.memory = memory;
+		this.persona = opts.persona;
+		this.detach = detach;
+		this.settleMs = opts.settleMs ?? 10_000;
+	}
+
+	static async open(opts: AgentOptions): Promise<Agent> {
+		// Configuration is checked before anything is written: a bad MODEL leaves no profile behind.
+		const resolved = resolveModels(opts);
+
+		const profileDir = path.join(opts.dataDir, "profiles", opts.profile);
+		const workspaceDir = path.join(profileDir, "workspace");
+		mkdirSync(workspaceDir, { recursive: true });
+
+		// One SQLite connection for everything, so OptChat's writes share Pi's queue and never
+		// interleave with a Pi transaction. The pragmas mirror chord's openNodeSqliteDatabase();
+		// we open the connection ourselves to keep it for memory's synchronous reads.
+		const sqlite = new DatabaseSync(path.join(profileDir, "agent.sqlite"), { timeout: 5_000 });
+		const db = new NodeSqliteDatabase(sqlite);
+		try {
+			await db.exec("PRAGMA journal_mode = WAL");
+			await db.exec("PRAGMA synchronous = NORMAL");
+			await db.exec("PRAGMA wal_autocheckpoint = 1000");
+			const read: Read = (sql, ...params) => sqlite.prepare(sql).iterate(...params) as Iterable<Record<string, unknown>>;
+			return await Agent.boot(db, read, workspaceDir, opts, resolved);
+		} catch (error) {
+			await db.close().catch(() => {});
+			throw error;
+		}
+	}
+
+	private static async boot(
+		db: NodeSqliteDatabase,
+		read: Read,
+		workspaceDir: string,
+		opts: AgentOptions,
+		resolved: ResolvedModels,
+	): Promise<Agent> {
+		const storage = await SqliteStorage.open(db);
+		const { models, compactor } = resolved;
+		const compress = createCompressor({
+			model: () => ({ model: compactor, reasoning: opts.compactorReasoning ?? "medium", stream: models.streamSimple.bind(models) }),
+			retryable: isRetryableAssistantError,
+			onUsage: (reply) => console.debug(`[optchat] summary usage ${JSON.stringify(reply.usage)}`),
+		});
+		const memory = await openMemory(new SqliteStore(db, read), compress, {
+			warn: (warning) => console.warn(`[optchat] ${warning}`),
+		});
+		let harness: Harness | undefined;
+		try {
+			const memoryExtension = optchat({
+				memory,
+				// The app's own context for a turn, sent right after the view: cheap, never logged.
+				afterView: () =>
+					`Now: ${new Date().toISOString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})${opts.turnContext ? `\n${opts.turnContext}` : ""}`,
+				search: opts.search,
+			});
+
+			const registry = createRegistry();
+			// Sections render in install order, so the persona goes first: it leads the prompt,
+			// ahead of the tool docs, OptChat's memory doc and any instructions.
+			registry.install(opts.persona.extension());
+			// Never throws: a persona problem degrades the prompt, it never stops the boot.
+			const layers = await opts.persona.statusOfAll();
+			const present = layers.flatMap((l) => (l.status === "present" ? [l.layer] : []));
+			const notes = [
+				...layers.flatMap((l) => (l.status === "missing" ? [`no ${l.layer}`] : [])),
+				...layers.flatMap((l) =>
+					l.status === "unreadable" ? [`${l.layer} unreadable: ${l.code}; the prompt keeps its last shown text`] : [],
+				),
+			];
+			console.log(
+				present.length
+					? `persona: ${present.join(", ")} from ${opts.persona.dir}${notes.length ? ` (${notes.join("; ")})` : ""}`
+					: `persona: none of SOUL.md, IDENTITY.md, ROLE.md readable in ${opts.persona.dir} — the agent has no persona`,
+			);
+			registry.install(createCodingTools()); // bash, read, write, edit
+			registry.install(memoryExtension.extension);
+
+			harness = await Harness.open(
+				storage,
+				{
+					models,
+					registry,
+					env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspaceDir }),
+					// OptChat's summaries replace Pi's compaction; the extension declines any that starts.
+					settings: { compaction: { enabled: false } },
+					onReport: ({ kind, error }) => console.warn(`[harness] ${kind}: ${error instanceof Error ? error.message : String(error)}`),
+				},
+				ctx,
+			);
+			const detach = memoryExtension.attach(harness, ctx);
+			harness.resume(); // continue runs the last process left unfinished
+
+			// The root conversation is the one OptChat remembers. Created on first use, then
+			// reconfigured so MODEL / instructions in the environment always take effect.
+			const root = await harness.root(ctx, { agent: { model: opts.model, cwd: workspaceDir } });
+			const agent = await root.agent(ctx);
+			const change: { -readonly [K in keyof AgentChange]: AgentChange[K] } = {};
+			if (agent.model?.provider !== opts.model.provider || agent.model?.modelId !== opts.model.modelId) change.model = opts.model;
+			if (agent.cwd !== workspaceDir) change.cwd = workspaceDir;
+			// An unset `SYSTEM_PROMPT` means none: clear whatever an earlier start stored.
+			if (agent.instructions !== opts.instructions) change.instructions = opts.instructions ?? null;
+			if (Object.keys(change).length > 0) await root.configure(change, ctx);
+
+			return new Agent(harness, root, memory, detach, opts);
+		} catch (error) {
+			await harness?.close(ctx).catch(() => {});
+			await memory.close().catch(() => {});
+			throw error;
+		}
+	}
+
+	/**
+	 * Send one message and wait for the answer. `requestId` makes it durable and
+	 * idempotent: a redelivered message returns the original submission instead of
+	 * running twice. A message that arrives mid-run queues behind the current one.
+	 */
+	async ask(text: string, requestId: string): Promise<string> {
+		const submission = await this.root.submit({ type: "input", content: text, requestId }, ctx);
+		const settled = await submission.wait(ctx);
+		if (settled.status === "done" && settled.answer != null) {
+			const answer = await this.root.commit((tx) => tx.entry(AssistantEntry, settled.answer!), ctx);
+			return answerText(answer as { model?: unknown[] } | undefined);
+		}
+		return `run ended without an answer: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`;
+	}
+
+	/** The memory view the next request starts from (what the model "remembers"). */
+	view(): string {
+		return this.memory.render();
+	}
+
+	/**
+	 * The system prompt's sections in order, to see what prepends every request: the
+	 * persona layers and the instructions spelled out, everything else by key.
+	 */
+	async prompt(): Promise<string> {
+		const agent = await this.root.agent(ctx);
+		const lines: string[] = [];
+		for (const [index, section] of agent.sections.entries()) {
+			const n = index + 1;
+			if (section.key.startsWith(PERSONA_KEY)) {
+				const status = await this.persona.status(section.key.slice(PERSONA_KEY.length) as PersonaLayer);
+				lines.push(
+					status.status === "present"
+						? `  ${n}. ${section.key}\n${indent(status.text)}`
+						: `  ${n}. ${section.key}  (${
+								status.status === "unreadable"
+									? `unreadable: ${status.code}; the prompt keeps its last shown text`
+									: "missing or empty: left out of the prompt"
+							})`,
+				);
+			} else if (section.key === "instructions") {
+				lines.push(agent.instructions ? `  ${n}. instructions\n${indent(agent.instructions)}` : `  ${n}. instructions (none)`);
+			} else {
+				lines.push(`  ${n}. ${section.key}`);
+			}
+		}
+		return `system prompt, in order:\n${lines.join("\n")}`;
+	}
+
+	/**
+	 * Wait until OptChat has reset the context and finished remembering the last run, then give
+	 * pending summaries whatever is left of the settle window. Anything not finished is redone on
+	 * the next start, from the log's receipts, so the bound only trades a little redo for a prompt exit.
+	 */
+	private async drain(): Promise<void> {
+		const deadline = Date.now() + this.settleMs;
+		while (Date.now() < deadline) {
+			await this.harness.waitForIdle(ctx);
+			// After a run, the extension resets the context (one reset entry, nothing else) and starts remembering.
+			const context = (await this.root.context(ctx)).entries;
+			const remembering = (await this.harness.inspect(ctx)).tasks.some((task) => task.record.kind === "optchat.remember");
+			if (!context.some((entry) => entry.kind !== ResetEntry.kind) && !remembering) break;
+			await sleep(50);
+		}
+		await Promise.race([this.memory.settle().catch(() => {}), sleep(Math.max(0, deadline - Date.now()))]);
+	}
+
+	/** Wait for in-flight runs, let OptChat remember them, then close storage cleanly. */
+	async close(): Promise<void> {
+		await this.harness.waitForIdle(ctx);
+		await this.drain();
+		this.detach();
+		await this.memory.close();
+		await this.harness.close(ctx);
+	}
+}

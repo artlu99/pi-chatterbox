@@ -1,0 +1,248 @@
+import {
+	Client,
+	DiscordjsErrorCodes,
+	Events,
+	GatewayIntentBits,
+	PermissionsBitField,
+	type Message,
+} from "discord.js";
+import type { InboundMessage, Transport } from "./types.js";
+
+/** Discord rejects message content longer than this many characters. */
+export const DISCORD_MAX_LENGTH = 2000;
+
+export interface DiscordOptions {
+	token?: string;
+	/**
+	 * Discord user ids allowed to talk to the agent. Required, and enforced: the agent can run
+	 * shell commands on this machine, so whoever can message it can use them.
+	 */
+	allowedUserIds: readonly string[];
+	/** Serve only these channel ids (DMs are always served). Empty: every channel. */
+	allowedChannelIds?: readonly string[];
+	/**
+	 * Also answer every message in `allowedChannelIds`, without an @mention. Requests the
+	 * privileged Message Content intent, which must also be enabled in the Developer Portal.
+	 */
+	messageContent?: boolean;
+	/** Injected by tests; defaults to a real discord.js client. */
+	client?: Client;
+	/** How often to refresh the "typing" indicator; 0 turns it off. Default 9s (Discord shows one call for 10s). */
+	typingIntervalMs?: number;
+}
+
+/** What `classify()` needs to know about a message and who may talk. */
+export interface Allow {
+	botId: string;
+	userIds: ReadonlySet<string>;
+	channelIds: ReadonlySet<string>;
+	respondToChannel: boolean;
+}
+
+export type Verdict = { readonly ok: true; readonly message: InboundMessage } | { readonly ok: false; readonly reason: string };
+
+/** Remove the bot's @mention from a message; everything else stays as written. */
+export function stripBotMention(content: string, botId: string): string {
+	if (!botId) return content.trim();
+	return content.replace(new RegExp(`<@!?${botId}>`, "g"), "").trim();
+}
+
+/**
+ * Decide whether a message is for the agent, and shape it if so. A message is for the agent
+ * when it is a DM, or it @mentions the bot, or (opt-in) it is in an allowlisted channel.
+ */
+export function classify(message: Message, allow: Allow): Verdict {
+	if (message.author.bot || message.author.id === allow.botId) return { ok: false, reason: "bot" };
+	const dm = message.channel.isDMBased();
+	const inAllowedChannel = allow.channelIds.has(message.channelId);
+	const addressed = dm || message.mentions.has(allow.botId) || (allow.respondToChannel && inAllowedChannel);
+	if (!addressed) return { ok: false, reason: "not addressed" };
+	if (!dm && allow.channelIds.size > 0 && !inAllowedChannel) return { ok: false, reason: "channel not allowed" };
+	if (!allow.userIds.has(message.author.id)) return { ok: false, reason: "user not allowed" };
+	const text = stripBotMention(message.content, allow.botId);
+	if (!text) return { ok: false, reason: "empty" };
+	return {
+		ok: true,
+		message: {
+			chatId: message.channelId, // a thread's own id, so replies stay in the thread
+			messageId: message.id, // the durable requestId: a redelivered message is not run twice
+			userId: message.author.id,
+			username: message.author.displayName,
+			text,
+		},
+	};
+}
+
+/**
+ * Split text into Discord-sized messages, cutting at the best boundary inside the limit:
+ * a paragraph break, then a line break, then a space; a hard cut when there is none.
+ * Only the separators between parts are dropped, nothing else.
+ */
+export function chunk(text: string, maxLength = DISCORD_MAX_LENGTH): string[] {
+	const parts: string[] = [];
+	let rest = text;
+	while (rest.length > maxLength) {
+		const head = rest.slice(0, maxLength);
+		let cut = Math.max(head.lastIndexOf("\n\n"), head.lastIndexOf("\n"), head.lastIndexOf(" "));
+		if (cut <= 0) cut = maxLength;
+		// Never split a surrogate pair (an emoji) in half.
+		if (cut < rest.length && /[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
+		parts.push(rest.slice(0, cut));
+		rest = rest.slice(cut).replace(/^\s+/, "");
+	}
+	if (rest) parts.push(rest);
+	return parts;
+}
+
+/** Turn discord.js's errors into the message a person needs. */
+export function describe(error: unknown): Error {
+	const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
+	if (code === DiscordjsErrorCodes.TokenInvalid || code === DiscordjsErrorCodes.TokenMissing || status === 401) {
+		return new Error("Discord rejected DISCORD_BOT_TOKEN. Reset the token in the Developer Portal (Bot → Reset Token) and update .env.", {
+			cause: error,
+		});
+	}
+	if (code === DiscordjsErrorCodes.DisallowedIntents || code === DiscordjsErrorCodes.InvalidIntents) {
+		return new Error(
+			'Discord refused the gateway intents: enable "Message Content Intent" under Privileged Gateway Intents on the Bot page of the Developer Portal, or unset DISCORD_MESSAGE_CONTENT to run without it.',
+			{ cause: error },
+		);
+	}
+	return error instanceof Error ? error : new Error(String(error));
+}
+
+const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);
+
+/** How long Discord shows a "typing" indicator after one call. */
+const TYPING_MS = 10_000;
+
+export class DiscordTransport implements Transport {
+	readonly name = "discord";
+	/** Told to the model each turn, since it shapes how answers should be written. */
+	readonly context =
+		"Channel: Discord (a chat app). Replies render Markdown. A reply longer than 2000 characters is split into several messages, so keep each reply as short as the task allows.";
+
+	private readonly token: string;
+	private readonly allow: Allow;
+	private readonly client: Client;
+	private readonly typingIntervalMs: number;
+	private onMessage: ((msg: InboundMessage) => Promise<void>) | null = null;
+	/** Per chat: how many runs are in flight, and the timer that keeps the typing indicator on. */
+	private readonly typing = new Map<string, { waiting: number; timer: NodeJS.Timeout }>();
+	private stopped = false;
+
+	constructor(options: DiscordOptions) {
+		this.token = options.token?.trim() ?? "";
+		if (!this.token) throw new Error("DiscordTransport: DISCORD_BOT_TOKEN is not set.");
+		const userIds = new Set(options.allowedUserIds.map((id) => id.trim()).filter(Boolean));
+		if (userIds.size === 0) {
+			throw new Error(
+				"DiscordTransport: DISCORD_ALLOWED_USER_IDS is empty. The agent can run shell commands on this machine, " +
+					"so only the Discord user ids listed there may talk to it. To find yours: Discord → Settings → Advanced → " +
+					"Developer Mode, then right-click your name → Copy User ID.",
+			);
+		}
+		const channelIds = new Set((options.allowedChannelIds ?? []).map((id) => id.trim()).filter(Boolean));
+		this.allow = { botId: "", userIds, channelIds, respondToChannel: options.messageContent === true && channelIds.size > 0 };
+
+		// Least privilege by default: DMs and @mentions carry their content without the
+		// privileged Message Content intent, so it is requested only when asked for.
+		const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages];
+		if (options.messageContent) intents.push(GatewayIntentBits.MessageContent);
+		this.client = options.client ?? new Client({ intents });
+		this.typingIntervalMs = options.typingIntervalMs ?? TYPING_MS - 1_000;
+	}
+
+	static fromEnv(): DiscordTransport {
+		return new DiscordTransport({
+			token: process.env.DISCORD_BOT_TOKEN,
+			allowedUserIds: idList(process.env.DISCORD_ALLOWED_USER_IDS),
+			allowedChannelIds: idList(process.env.DISCORD_ALLOWED_CHANNEL_IDS),
+			messageContent: process.env.DISCORD_MESSAGE_CONTENT === "1",
+		});
+	}
+
+	async start(onMessage: (msg: InboundMessage) => Promise<void>, onEnd?: () => void): Promise<void> {
+		this.onMessage = onMessage;
+		this.client.on(Events.MessageCreate, (message) => void this.receive(message));
+		this.client.on(Events.ClientReady, (client) => {
+			const bot = client.user;
+			const permissions = new PermissionsBitField([
+				PermissionsBitField.Flags.ViewChannel,
+				PermissionsBitField.Flags.SendMessages,
+				PermissionsBitField.Flags.EmbedLinks,
+				PermissionsBitField.Flags.ReadMessageHistory,
+			]).bitfield.toString();
+			console.log(`discord: logged in as ${bot?.tag ?? bot?.id}${bot ? ` (${bot.id})` : ""}`);
+			// The bot's user id is its application id, which is all an invite link needs.
+			console.log(`discord: invite it to a server with https://discord.com/oauth2/authorize?client_id=${bot?.id}&scope=bot&permissions=${permissions}`);
+		});
+		this.client.on(Events.Error, (error) => {
+			console.error("[discord] client error:", describe(error).message);
+			const code = (error as { code?: unknown } | undefined)?.code;
+			if (code === DiscordjsErrorCodes.TokenInvalid || code === DiscordjsErrorCodes.TokenMissing) onEnd?.(); // it can never reconnect
+		});
+		this.client.on(Events.ShardReconnecting, () => console.warn("[discord] gateway connection lost; reconnecting…"));
+		this.client.on(Events.ShardResume, () => console.log("[discord] gateway connection resumed"));
+		this.client.on(Events.Invalidated, () => console.warn("[discord] session invalidated; the client reconnects with a new session"));
+
+		try {
+			await this.client.login(this.token);
+		} catch (error) {
+			throw describe(error);
+		}
+	}
+
+	async send(chatId: string, text: string): Promise<void> {
+		this.typingDone(chatId); // whether or not the send works, nothing is waiting on this run any more
+		const channel = await this.client.channels.fetch(chatId);
+		// `isTextBased()` alone still admits group DMs, which have no `send` in discord.js's types.
+		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
+		for (const part of chunk(text)) await channel.send({ content: part });
+	}
+
+	async stop(): Promise<void> {
+		this.stopped = true;
+		for (const chatId of [...this.typing.keys()]) this.typingDone(chatId);
+		this.client.destroy();
+	}
+
+	private async receive(message: Message): Promise<void> {
+		if (this.stopped || !this.onMessage) return;
+		const verdict = classify(message, { ...this.allow, botId: this.client.user?.id ?? "" });
+		if (!verdict.ok) {
+			if (verdict.reason === "user not allowed") {
+				console.warn(`[discord] ignored ${message.author.id} in ${message.channelId}: not in DISCORD_ALLOWED_USER_IDS`);
+			}
+			return;
+		}
+		this.typingWhileWaiting(message.channelId, message.channel);
+		try {
+			await this.onMessage(verdict.message);
+		} catch (error) {
+			this.typingDone(message.channelId); // send() never came
+			console.error("[discord] handler failed:", error);
+		}
+	}
+
+	private typingWhileWaiting(chatId: string, channel: Message["channel"]): void {
+		if (this.typingIntervalMs <= 0 || !("sendTyping" in channel)) return; // off, or group DMs, which discord.js types without it
+		const state = this.typing.get(chatId);
+		if (state) {
+			state.waiting++;
+			return;
+		}
+		const tick = () => void channel.sendTyping().catch(() => {});
+		tick();
+		this.typing.set(chatId, { waiting: 1, timer: setInterval(tick, this.typingIntervalMs) });
+	}
+
+	private typingDone(chatId: string): void {
+		const state = this.typing.get(chatId);
+		if (!state) return;
+		if (--state.waiting <= 0) {
+			clearInterval(state.timer);
+			this.typing.delete(chatId);
+		}
+	}
+}
