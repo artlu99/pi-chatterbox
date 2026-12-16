@@ -1,60 +1,151 @@
+import { readFile } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
+import path from "node:path";
 import type { VoiceAudio } from "./transport/types.js";
 
 export interface PocketTtsOptions {
 	/** Base URL of `pocket-tts serve`, e.g. `http://localhost:8000`. Its presence turns voice replies on. */
 	url: string;
 	/**
-	 * Voice for spoken replies: a built-in name ("alba", "marius", …) or an http(s)/hf:// URL.
-	 * Unset: whatever voice `pocket-tts serve` was started with.
+	 * Voice for spoken replies, sent as the `voice_url` form field: a built-in name
+	 * ("alba", "marius", …) or an http(s)/hf:// URL. Unset: whatever voice
+	 * `pocket-tts serve` was started with.
 	 */
 	voice?: string;
-	/** Replies longer than this many characters are not spoken. 0 or unset: no limit. */
+	/**
+	 * Path to a cloned-voice .safetensors file, uploaded fresh on every reply as the
+	 * `voice_wav` form field — replacing the file needs no restart. Set by fromEnv from
+	 * TTS_VOICE + TTS_VOICE_DIR; wins over `voice`.
+	 */
+	voiceFile?: string;
+	/** Replies whose speakable text exceeds this many chars are not voiced (text fallback). Unset: VOICE_BUDGET_CHARS. 0: no limit. */
 	maxChars?: number;
+}
+
+/** Voice budget: replies whose speakable text exceeds this arrive as text. 1350 ≈ 90 s of speech at the measured ~15 chars/s. */
+const VOICE_BUDGET_CHARS = 1350;
+
+/** An http(s) or hf:// URL — `voice_url` accepts these verbatim. */
+function isVoiceUrl(voice: string): boolean {
+	return /^(https?|hf):\/\//.test(voice);
+}
+
+/** An audio-file extension, i.e. a value meant as a path rather than a voice name (.safetensors excluded: it is the cloned-voice format, handled by TTS_VOICE_DIR). */
+const AUDIO_EXT = /\.(wav|mp3|flac|ogg|opus|m4a|aiff?)$/i;
+
+/**
+ * A local file path — `voice_url` only takes built-in names or http(s)/hf:// URLs, so a
+ * path would fail every request with a 400. Cloned voices go through TTS_VOICE_DIR
+ * instead, or serve one as the service default (`pocket-tts serve --default-voice`).
+ */
+function localVoiceFile(voice: string): boolean {
+	return !isVoiceUrl(voice) && (/[\\/]/.test(voice) || /\.(wav|mp3|flac|ogg|opus|m4a|aiff?|safetensors)$/i.test(voice));
+}
+
+/** One line saying what a TTS_VOICE_DIR holds, for the missing-voice warning. */
+function describeVoiceDir(dir: string): string {
+	try {
+		const ids = readdirSync(dir)
+			.filter((f) => f.endsWith(".safetensors"))
+			.map((f) => f.replace(/\.safetensors$/i, ""))
+			.sort();
+		return ids.length > 0 ? `available: ${ids.join(", ")}` : "directory exists but holds no .safetensors files";
+	} catch {
+		return "directory missing or unreadable";
+	}
 }
 
 /**
  * Client for Kyutai's PocketTTS run as a separate service (`pocket-tts serve`).
  *
- * `POST /tts` (multipart) takes `text` and an optional `voice_url`, and streams `audio/wav`
- * back. Errors never throw: the text reply has already been delivered, so a failed voice
- * reply just logs.
+ * `POST /tts` (multipart) takes `text` plus one optional voice — `voice_url` (built-in
+ * name or http(s)/hf:// URL) or `voice_wav` (uploaded audio or .safetensors file) — and
+ * streams `audio/wav` back. Errors never throw: the text reply has already been delivered,
+ * so a failed voice reply just logs.
  */
 export class PocketTts {
 	readonly url: string;
 	readonly voice: string | undefined;
+	readonly voiceFile: string | undefined;
 	readonly maxChars: number;
 	/** Told to the model each turn, so it writes answers that survive being read aloud. */
 	readonly context =
-		"Voice replies are on: this answer is also read aloud as an audio message. Prefer short, plain prose; avoid code blocks, tables and links unless the task needs them.";
+		"Voice replies are on: this answer is delivered as a voice message, and text goes out only if audio fails. Prefer short, plain prose; avoid code blocks, tables and links unless the task needs them.";
 
 	constructor(options: PocketTtsOptions) {
 		this.url = options.url.replace(/\/+$/, "");
 		this.voice = options.voice || undefined;
-		this.maxChars = options.maxChars ?? 0;
+		this.voiceFile = options.voiceFile || undefined;
+		this.maxChars = options.maxChars ?? VOICE_BUDGET_CHARS;
 	}
 
-	/** Voice replies are on only when `POCKET_TTS_URL` is set. */
+	/**
+	 * Voice replies are on only when `POCKET_TTS_URL` is set. TTS_VOICE names the voice: a
+	 * built-in name or http(s)/hf:// URL goes out as `voice_url`; when TTS_VOICE_DIR is set,
+	 * a bare identifier (optionally written with its .safetensors suffix) names a cloned-voice
+	 * file in that directory, uploaded fresh as `voice_wav` on every reply.
+	 */
 	static fromEnv(env: Record<string, string | undefined> = process.env): PocketTts | undefined {
 		const url = env.POCKET_TTS_URL?.trim();
 		if (!url) return undefined;
+		const voiceDir = env.TTS_VOICE_DIR?.trim() || undefined;
+		let voice = env.TTS_VOICE?.trim() || undefined;
+		let voiceFile: string | undefined;
+		if (voice && voiceDir && !isVoiceUrl(voice) && !/[\\/]/.test(voice) && !AUDIO_EXT.test(voice)) {
+			// Cloned voice by identifier: <dir>/<identifier>.safetensors.
+			const id = voice.replace(/\.safetensors$/i, "");
+			voiceFile = path.join(voiceDir, `${id}.safetensors`);
+			voice = undefined;
+			if (!existsSync(voiceFile)) {
+				console.warn(
+					`[tts] TTS_VOICE "${id}" has no file at ${voiceFile} (${describeVoiceDir(voiceDir)}). ` +
+						"Voice replies fall back to text until it exists; no restart needed.",
+				);
+			}
+		} else if (voice && localVoiceFile(voice)) {
+			console.warn(
+				`[tts] TTS_VOICE="${voice}" looks like a local file, but pocket-tts serve's voice_url only takes built-in ` +
+					"names or http(s)/hf:// URLs. For a cloned voice: put its .safetensors file in TTS_VOICE_DIR and set " +
+					"TTS_VOICE to the file's identifier, or serve it as the service default with " +
+					"`pocket-tts serve --default-voice voice.safetensors`. Using the service's default voice.",
+			);
+			voice = undefined;
+		} else if (voice && !voiceDir) {
+			console.log(`[tts] TTS_VOICE "${voice}" has no TTS_VOICE_DIR, so it goes to pocket-tts as a built-in voice name (cloned voices need TTS_VOICE_DIR).`);
+		}
+		// The voice budget is the VOICE_BUDGET_CHARS constant — tuning is code, not configuration.
 		return new PocketTts({
 			url,
-			voice: env.TTS_VOICE,
-			maxChars: Number(env.VOICE_MAX_CHARS) || 0,
+			voice,
+			voiceFile,
 		});
 	}
 
-	/** Speech for `text`, verbatim bytes. `null` when the service fails, the reply is too long, or it says nothing. */
+	/** Speech for `text`, verbatim bytes. `null` when the gate, the service, or the cap says no. */
 	async speak(text: string): Promise<VoiceAudio | null> {
-		const speech = speakable(text);
-		if (!speech) return null;
-		if (this.maxChars > 0 && speech.length > this.maxChars) {
-			console.debug(`[tts] reply of ${speech.length} chars is over the ${this.maxChars}-char voice cap; text only`);
+		const gate = voiceGate(text, this.maxChars);
+		if (gate) {
+			console.debug(`[tts] reply gated from voice: ${gate}`);
 			return null;
 		}
+		const speech = speakable(text);
+		if (!speech) return null;
+		// The start marker for the generation — the longest silence in a voice reply.
+		console.debug(`[tts] voicing ${speech.length} chars…`);
 		const form = new FormData();
 		form.append("text", speech);
-		if (this.voice) form.append("voice_url", this.voice);
+		if (this.voiceFile) {
+			// Uploaded fresh on every reply, so a re-exported voice applies on the next turn.
+			try {
+				const voiceBytes = await readFile(this.voiceFile);
+				form.append("voice_wav", new Blob([voiceBytes]), path.basename(this.voiceFile));
+			} catch (error) {
+				console.error(`[tts] voice file ${this.voiceFile} unreadable, replying as text:`, error instanceof Error ? error.message : error);
+				return null;
+			}
+		} else if (this.voice) {
+			form.append("voice_url", this.voice);
+		}
 		try {
 			const response = await fetch(`${this.url}/tts`, { method: "POST", body: form });
 			if (!response.ok) {
@@ -69,6 +160,41 @@ export class PocketTts {
 			return null;
 		}
 	}
+}
+
+/** A fenced code block, terminated or not — the fence marker alone is evidence enough. */
+const FENCE = /```/;
+/** One markdown list marker (bulleted or ordered) at a line start; a dash mid-sentence is prose. */
+const LIST_MARKER = /^\s{0,3}[-*+]\s+/m;
+const ORDERED_MARKER = /^\s{0,3}\d+[.)]\s+/m;
+/** A markdown link — [label](url) — optionally an image. */
+const MD_LINK = /!?\[[^\]]*\]\([^)]*\)/;
+/** A bare URL, scheme or www. Reading one aloud is worse than not speaking the reply. */
+const BARE_URL = /https?:\/\/\S+|www\.\S+/i;
+/** A markdown table row. */
+const TABLE_ROW = /^\s{0,3}\|.*\|\s*$/m;
+/** PocketTTS on this box speaks ~15 chars per second (measured 2026-12: 55 chars → 3.6 s WAV). */
+const CHARS_PER_SECOND = 15;
+
+/**
+ * Decide whether a reply should be read aloud, and if not, why. Returns null when the
+ * reply is voice-worthy; otherwise the reasons, for the log. Runs on the RAW reply —
+ * speakable() erases the evidence (fences become ", code omitted,", bullets become
+ * commas) — while the budget is checked against the speakable text, which is what would
+ * be synthesized. All-or-nothing: one reason gates the whole reply, which then goes out
+ * as text (deliverReply's fallback), exactly where the journal keeps it anyway.
+ */
+export function voiceGate(text: string, maxChars: number): string | null {
+	const reasons: string[] = [];
+	if (FENCE.test(text)) reasons.push("code fence");
+	if (LIST_MARKER.test(text) || ORDERED_MARKER.test(text)) reasons.push("list");
+	if (MD_LINK.test(text) || BARE_URL.test(text)) reasons.push("link");
+	if (TABLE_ROW.test(text)) reasons.push("table");
+	const speech = speakable(text);
+	if (maxChars > 0 && speech.length > maxChars) {
+		reasons.push(`over the ${maxChars}-char voice budget (~${Math.round(maxChars / CHARS_PER_SECOND)} s of speech at ~${CHARS_PER_SECOND} chars/s)`);
+	}
+	return reasons.length > 0 ? reasons.join(", ") : null;
 }
 
 /** Text as it should be spoken: Markdown is not pronounceable. */

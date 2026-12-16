@@ -33,9 +33,9 @@ The shipped files are a starting point, not a verdict — especially the name in
 - Every message is kept and becomes one line: a short one word for word, a longer one summarized by the **compactor** model to about 512 bytes.
 - Pairs of lines merge into a binary tree of summaries, so recent lines cover one message each and older lines cover more.
 - Each request starts from a fresh context: a bounded **view** of the tree (up to 128 KB), the previous exchange, and the new message. Pi's own compaction is off.
-- The agent reads originals with `zoom` and `date` (plus `search` with `OPTCHAT_SEARCH=1`).
+- The agent reads originals with `zoom` and `date`, and can `search` them (always on).
 
-Summaries are extra model calls on the compactor model. Set `COMPACTOR_MODEL` to something cheap.
+Summaries are extra model calls on the compactor model. They are written by our own plain-prompt summarizer (`src/summarize.ts`), not by pi-optchat's COMPACT prompt, which made glm-5.3-flash think for 4–9 minutes per merge; on the Coding Plan `zai/glm-5.3-flash` is fine for them (about 7–20 s and 500–2,700 tokens per summary).
 
 ## Layout
 
@@ -44,11 +44,10 @@ src/
 ├── index.ts               # entrypoint: loads .env, boots the profile + chosen channel
 ├── agent.ts               # durable core: one SQLite connection for Pi Durable AND OptChat memory
 ├── persona.ts             # SOUL.md / IDENTITY.md / ROLE.md as the leading prompt sections
-├── model.ts               # MODEL / COMPACTOR_MODEL resolution + key diagnostics
+├── model.ts               # MODEL / COMPACTOR_MODEL overrides + their defaults
 ├── providers.ts           # the model registry: Z.ai's Coding Plan over the Anthropic protocol, no OpenAI or Anthropic (+ providers.test.ts)
 ├── tts.ts                 # PocketTTS client: voice replies (+ tts.test.ts)
 ├── audio.ts               # WAV duration + ffmpeg WAV → OGG/Opus (+ audio.test.ts)
-├── env.ts                 # tiny .env loader
 └── transport/
     ├── types.ts           # the Transport seam (InboundMessage / start / send / stop)
     ├── cli.ts             # terminal transport
@@ -61,6 +60,7 @@ persona/
 └── ROLE.md                # the job
 data/profiles/<name>/
 ├── agent.sqlite           # Pi Durable's tables AND OptChat's optchat_* tables, one database
+├── agent.lock             # single-writer lock (a Unix socket; src/single-writer.ts) — a second boot refuses
 └── workspace/             # the agent's bash/read/write/edit sandbox for this profile
 ```
 
@@ -70,11 +70,13 @@ Bun manages the packages (`bun.lock`); Node runs everything.
 
 ```bash
 bun install
-cp .env.example .env       # Discord bot token, your Discord user id, your Z.ai key
+cp .env.example .env       # dummies for the secrets + config; real keys arrive out of band (see Secrets)
 bun run start              # the example .env starts the Discord channel
 ```
 
-With no `CHANNEL` set at all, it starts on the terminal instead. There, `/prompt` prints the persona and the system prompt's sections in order, and `/memory` prints the view the agent's next request starts from.
+`bun run start` runs under `tsx watch`: saving any file under `src/` restarts the process on the same profile (a reply still in flight at that moment is not delivered — see Known gaps), and Ctrl+C stops it. `persona/` files and `.env` are not watched; they don't need it, they are read on every turn or every start.
+
+With no `CHANNEL` set at all, it starts on the terminal instead. Run that with the plain runner, `./node_modules/.bin/tsx src/index.ts`, because the watcher restarts on any terminal input and stays alive after the script exits. There, `/prompt` prints the persona and the system prompt's sections in order, and `/memory` prints the view the agent's next request starts from.
 
 Profiles keep separate memories and instructions:
 
@@ -85,39 +87,91 @@ OPTCHAT_PROFILE=personal bun run start
 
 Telegram and Slack remain templates: each file lists what to install and where to get credentials.
 
+## Secrets
+
+Credential values in `.env` are **dummies** — sentinels that keep the variable names present while the real keys arrive out of band. Real environment variables always win over `.env` (Node's `process.loadEnvFile()` fills only what is missing), and that one rule lets the same repo run under both delivery styles with no code difference:
+
+**On an instabox sandbox — instabox Secrets.** Save the key scoped to its host and select it for the box:
+
+```bash
+printf %s "$KEY" | instabox secrets set ZAI_API_KEY --host api.z.ai
+instabox secrets select box-b93b3c --secrets ZAI_API_KEY   # or --secrets all
+instabox secrets push box-b93b3c   # refresh the selection in a running box
+```
+
+The box never sees the real value. The secret arrives as a **placeholder environment variable** named after it, and an outbound proxy swaps the placeholder for the real value inside HTTPS request headers to the secret's hosts. So the placeholder shadows the `.env` dummy, the Bearer header carries the placeholder only as far as the proxy, and Z.ai sees the real key. Keep the dummy in `.env` regardless — a real value there would be shadowed anyway, and would be plaintext on disk for nothing.
+
+**Anywhere else — rewrite `.env` or export real vars.** On a plain machine (the prod server's OpenBao `.env` rewrite, CI, a laptop) there is no proxy: real values go into `.env` directly, or into the environment, which still wins.
+
+Three footnotes:
+
+- **`DISCORD_BOT_TOKEN` cannot ride the instabox proxy.** The gateway login carries the token inside the WebSocket identify payload, not in an HTTPS header, so there is nothing for the proxy to swap. Wherever the Discord channel actually runs, its real token goes in `.env` (or the environment) directly. (REST calls would work through the proxy; the gateway does not.)
+- **A 401 on the first request means neither source delivered.** Check `instabox secrets show <box>` for the selection and proxy status (it never prints values), and restart the process from a fresh shell so the placeholder is in its environment.
+- **Node rejects the proxy's certificate (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`) until it is told about it.** The proxy terminates HTTPS with its own CA, which is installed in the system trust store — but Node ignores that store and ships its own bundle. In the shell that starts the agent: `export NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/instabox-proxy.crt` (instabox machines; the `.bashrc` on this box already does). Until a Secret is selected for a host, its traffic isn't intercepted and plain Node works — a 401 from the model endpoint before the selection is not this failure.
+
 ## Discord
 
-The agent answers **DMs**, and in servers only the messages that **@mention** it. Replies go back to the same channel or thread.
+The agent answers **DMs**, and **every message** in the channels listed in `DISCORD_ALLOWED_CHANNEL_IDS` — no @mention needed; a thread hanging off one counts too. Every other server channel is ignored, mentions included, so it only listens where you told it to. With no channel list it falls back to answering @mentions anywhere (DM-only setups). Replies go back to the same channel or thread.
 
-**Only listed users can talk to it.** The agent can run shell commands on this machine, so the transport refuses to start without `DISCORD_ALLOWED_USER_IDS`, and it ignores everyone else.
+**Only listed users can talk to it.** The agent can run shell commands on this machine, so the transport refuses to start without `DISCORD_ALLOWED_USER_IDS`, and it ignores everyone else — in every channel.
+
+A step-by-step runbook with the exact portal settings lives in [runbooks/DISCORD_BOT_TOKEN.md](runbooks/DISCORD_BOT_TOKEN.md).
 
 ### Setup
 
 1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
 2. **Bot** → **Reset Token**, and put the token in `.env` as `DISCORD_BOT_TOKEN`.
 3. Find your own user id: Discord → Settings → Advanced → **Developer Mode**, then right-click your name → **Copy User ID**. Put it in `DISCORD_ALLOWED_USER_IDS` (comma-separated for more people).
-4. Set `CHANNEL=discord` in `.env` and run `bun run start`. It logs in and prints an **invite link** (View Channel, Send Messages, Embed Links, Read Message History). Open it to add the bot to a server you are in; you can then DM it, or @mention it in a channel.
+4. Copy the ids of the channels it should live in (Developer Mode → right-click a channel → **Copy Channel ID**) into `DISCORD_ALLOWED_CHANNEL_IDS`, and enable **Message Content Intent** under Privileged Gateway Intents on the portal's Bot page.
+5. Set `CHANNEL=discord` in `.env` and run `bun run start`. It logs in and prints an **invite link** (View Channel, Send Messages, Embed Links, Read Message History, Attach Files). Open it to add the bot to a server; from then on it answers every message in its channels, and DMs.
 
-No privileged intents are needed for that. To have it answer **every** message in certain channels, without a mention, set `DISCORD_ALLOWED_CHANNEL_IDS` and `DISCORD_MESSAGE_CONTENT=1`, and enable **Message Content Intent** under Privileged Gateway Intents on the portal's Bot page.
+The Message Content intent is requested automatically as soon as `DISCORD_ALLOWED_CHANNEL_IDS` is set — reading those messages without a mention needs it — and if it is not enabled on the portal, login fails with a message saying so. DMs and @mentions work without it.
 
 | Variable | Required | What it does |
 | --- | --- | --- |
 | `DISCORD_BOT_TOKEN` | yes | Bot token from the Developer Portal |
 | `DISCORD_ALLOWED_USER_IDS` | yes | The only users the agent answers |
-| `DISCORD_ALLOWED_CHANNEL_IDS` | no | In servers, serve only these channel ids (DMs are always served) |
-| `DISCORD_MESSAGE_CONTENT` | off | `1`: answer every message in the allowed channels, no @mention needed |
+| `DISCORD_ALLOWED_CHANNEL_IDS` | no | The channels the agent answers every message in (DMs are always served); unset, it answers @mentions anywhere |
 
 Replies longer than 2000 characters are split at paragraph, line or word boundaries, and a "typing" indicator shows while the agent works. The model is told it is answering on Discord and that replies render Markdown.
 
 ## Voice replies (PocketTTS)
 
-Point `POCKET_TTS_URL` at a running [PocketTTS](https://github.com/kyutai-labs/pocket-tts) (`pocket-tts serve`, Kyutai's CPU-only TTS) and every text reply is followed by a **voice message**: the reply text is cleaned of Markdown, sent to `POST /tts`, and the returned WAV becomes an OGG/Opus voice bubble on Discord (`ffmpeg` converts; install it on the VPS). Without ffmpeg, the WAV is attached as a plain file instead. The text reply is always the source of truth — audio failures are logged, never reported as errors.
+Point `POCKET_TTS_URL` at a running [PocketTTS](https://github.com/kyutai-labs/pocket-tts) (`pocket-tts serve`, Kyutai's CPU-only TTS) and replies arrive as **voice messages**: the reply text is cleaned of Markdown, sent to `POST /tts`, and the returned WAV becomes an OGG/Opus voice bubble on Discord (`ffmpeg` converts; install it on the VPS), carrying duration and waveform metadata so the bubble renders its real shape. The text is the **fallback** — sent only when audio generation or delivery fails, never alongside the voice message — and the conversation journal always keeps the text; audio never enters it. Audio failures are logged, never reported as errors. Without ffmpeg, the WAV is attached as a plain file instead.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `POCKET_TTS_URL` | unset (voice off) | Base URL of `pocket-tts serve`, e.g. `http://localhost:8000`. Set it to turn voice on. |
-| `TTS_VOICE` | the service's default | A built-in voice name (`alba`, `marius`, …) or an http(s)/hf:// URL for cloning |
-| `VOICE_MAX_CHARS` | no limit | Replies longer than this are not spoken |
+| `TTS_VOICE` | the service's default | A built-in voice name (`alba`, `marius`, …), an http(s)/hf:// URL to an audio sample, or — with `TTS_VOICE_DIR` — a cloned voice's identifier |
+| `TTS_VOICE_DIR` | unset | Directory of cloned-voice `.safetensors` files; `TTS_VOICE` then takes a file stem (`<stem>` for `<stem>.safetensors`) |
+
+The voice budget (replies over it arrive as text) is a code constant, not a variable.
+
+A **voice gate** filters what gets spoken at all: replies with code fences, lists, links, or tables — or over the budget — arrive as text instead, with the reason in the agent log. Inline code, emphasis and headings are fine spoken, so they never gate. The budget is a code constant (`VOICE_BUDGET_CHARS`, 1350 ≈ 90 s of speech, `src/tts.ts`); longer replies always arrive as text.
+
+The server install — systemd unit, caches, boot behavior, verification — has its own runbook: [runbooks/POCKET_TTS_SERVER.md](runbooks/POCKET_TTS_SERVER.md) (systemd, not pm2, and why).
+
+### A cloned voice
+
+PocketTTS clones a voice from an audio sample. Export the sample once — it becomes a voice embedding that loads very fast — and then either serve it as the service's default (every reply in that voice, no pi-chatterbox configuration) or put it in `TTS_VOICE_DIR` and select it by identifier:
+
+```bash
+pocket-tts export-voice sample.wav voice.safetensors   # the first 30 seconds are used
+
+# Service-wide default (keep TTS_VOICE unset):
+pocket-tts serve --default-voice voice.safetensors
+
+# Or selectable per identifier from .env:
+mv voice.safetensors /data/home/pocket-tts/voices/mine.safetensors
+#   TTS_VOICE_DIR=/data/home/pocket-tts/voices
+#   TTS_VOICE=mine
+```
+
+With `TTS_VOICE_DIR` set, `TTS_VOICE` takes the file stem — the identifier — and the bot uploads the file fresh on every reply (`voice_wav`), so adding or replacing a voice needs no restart of either side. A missing identifier is reported at startup along with the identifiers that do exist, and replies go out as text until the file appears. No HTTP server over the directory is needed — deliberately: the `voice_url` route does accept http(s) URLs, but pocket-tts caches downloads keyed by URL hash, so a replaced file would keep speaking the *old* voice until that cache is cleared. The upload path can't go stale.
+
+Without `TTS_VOICE_DIR`, `TTS_VOICE` only takes what `pocket-tts serve`'s `voice_url` accepts — a built-in name or an http(s)/hf:// URL, not a local file; a local value is reported at startup and replaced by the service's default voice.
+
+The sample and its embedding are biometric material: keep them out of git (treat them like secrets), and clone only voices you have consent to clone — pocket-tts's usage policy forbids impersonation.
 
 PocketTTS itself is best run as its own service on the same machine — `uvx pocket-tts serve` (Python) or the standalone Rust binary from its releases (no Python, needs AVX2), kept on localhost. It loads the model once and streams WAV as it generates (~200 ms to the first chunk, faster than real time on a CPU).
 
@@ -129,8 +183,8 @@ The default is Z.ai's **GLM Coding Plan**, reached through Z.ai's Anthropic-comp
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `MODEL` | — (required) | `zai/glm-5.4` in the example |
-| `COMPACTOR_MODEL` | same as `MODEL` | `zai/glm-5.3-flash` in the example: the model that writes OptChat's summary lines |
+| `MODEL` | `zai/glm-5.4` (code) | Override with `provider/model-id` to use another provider of the registry |
+| `COMPACTOR_MODEL` | `zai/glm-5.3-flash` (code) | The model that writes OptChat's summary lines — deliberately the plan's cheapest |
 | `ZAI_API_KEY` | — | Your Coding Plan key, sent as a Bearer token |
 | `ZAI_ANTHROPIC_BASE_URL` | `https://api.z.ai/api/anthropic` | Only if Z.ai moves its endpoint |
 
@@ -147,14 +201,22 @@ OpenAI and Anthropic are removed from the registry. pi-ai's other built-in provi
 | --- | --- | --- |
 | `CHANNEL` | `cli` when unset | `discord` in `.env.example`; also `cli` \\| `telegram` \\| `slack` |
 | `OPTCHAT_PROFILE` | `default` | Which memory database and instructions to open |
-| `COMPACTOR_REASONING` | `medium` | Compactor thinking level (`minimal`…`max`) |
-| `OPTCHAT_SEARCH` | off | `1` adds the `search` tool |
-| `OPTCHAT_SETTLE_MS` | `10000` | How long shutdown waits for pending summaries |
 | `PERSONA_DIR` | `persona` | Directory holding `SOUL.md`, `IDENTITY.md`, `ROLE.md` |
 | `SYSTEM_PROMPT` | none | Extra instructions, rendered after the persona and the memory docs |
 | `DISCORD_*` | — | See [Discord](#discord) |
 | `MODEL`, `COMPACTOR_MODEL`, `ZAI_*` | — | See [Models and providers](#models-and-providers) |
-| `POCKET_TTS_URL`, `TTS_VOICE`, `VOICE_MAX_CHARS` | — | See [Voice replies](#voice-replies-pockettts) |
+| `POCKET_TTS_URL`, `TTS_VOICE`, `TTS_VOICE_DIR` | — | See [Voice replies](#voice-replies-pockettts) |
+
+The rest is deliberately **code, not configuration** — tuned by running the bot, so `.env` carries only user settings:
+
+| Constant | Where | Value |
+| --- | --- | --- |
+| `SETTLE_MS` | `src/index.ts` | 10 s — how long shutdown waits for pending summaries |
+| `SUMMARY_JOBS` | `src/index.ts` | 4 — summary builds in flight at once (raised after the 2026-12-15 request-rate storm) |
+| `SUMMARY_RETRY_MS` | `src/index.ts` | 60 s — wait before a failed summary retries |
+| `READY_TIMEOUT_MS` | `src/index.ts` | 5 min — boot waits this long for the memory backlog before coming online anyway |
+| `SEARCH` | `src/index.ts` | on — the `search` tool over original messages |
+| `VOICE_BUDGET_CHARS` | `src/tts.ts` | 1350 — voice budget in chars of speakable text |
 
 `MODEL`/`SYSTEM_PROMPT` are re-applied to an existing profile on every start (an unset `SYSTEM_PROMPT` clears it), so changing them in `.env` takes effect. `MODEL` and `COMPACTOR_MODEL` are checked at boot against what their provider serves; the error lists them.
 
@@ -174,21 +236,21 @@ OpenAI and Anthropic are removed from the registry. pi-ai's other built-in provi
 - Persona: leads the prompt (`SOUL.md`, `IDENTITY.md`, `ROLE.md`, then OptChat's doc, then `SYSTEM_PROMPT`); an edit mid-process reaches the next request as a minimal system-entry patch; an unreadable file keeps its last shown text and is reported, without stopping the boot or the request.
 - Z.ai provider: 8 tests (`src/providers.test.ts`) pin the endpoint on the provider and on every model, the three plan models, the Bearer header and the absence of OpenAI and Anthropic. Against the real endpoint with a dummy key, Z.ai answers `401 token expired or incorrect`, which is its invalid-key reply rather than its no-credentials reply: the request reached `https://api.z.ai/api/anthropic` and the Bearer header was read.
 - Discord transport: 22 tests against a fake client, with no token needed. They cover who is answered (allowlist, DMs vs. @mentions, bots ignored), mention stripping, splitting of long replies, the typing indicator and shutdown. Against the real Discord API, with an invalid token, login fails with a clear message and a non-zero exit.
-- Node and Bun: with Bun installing the packages, typecheck, the 30 tests and the smoke test pass on Node 22.13.0, 22.23.3, 24.24.0 and 25.9.0. `bun run` executes the scripts with the real Node on the PATH.
+- Node and Bun: with Bun installing the packages, typecheck, the 101 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
 
 Not verified here (needs a real key or bot token): a **real completion from Z.ai** (only that requests reach the endpoint and are rejected for the dummy key), a real summarization by the compactor, how the shipped persona shapes the model's behavior (only that it is in the prompt), a **live Discord session** (a real message received and a real reply delivered), and the Telegram and Slack templates.
 
 ## Known gaps
 
 - **All chats share one profile's memory.** A profile is one endless chat, which suits a personal agent. For separate memories, run one process per profile. For a group chat, give the compactor a speaker-aware prompt (see `pi-optchat` `docs/durable.md`).
-- **After a restart, answers of runs resumed by `resume()` land in the transcript but aren't pushed to the chat.** A `conversation.watch()` forwarder would close this.
+- **After a restart, answers of runs resumed by `resume()` land in the transcript but aren't pushed to the chat.** A `conversation.watch()` forwarder would close this. Since `bun run start` watches `src/`, every saved edit is such a restart.
 - **Text only.** Images aren't passed through `offloadImages`, so keep inputs to text for now. On Discord, a message with no text (only attachments) is ignored, and edited messages don't trigger a new run.
 - **Telegram and Slack are untested stubs**; message length caps are noted in each file.
 
 ## Notes
 
 - **Bun is the package manager, Node is the runtime.** `bun install` writes `bun.lock`; there is no `package-lock.json` and no `.npmrc` (Bun resolves pi-optchat's optional peer range of pi-durable `~1.5 || ~1.6` on its own, where npm needed `legacy-peer-deps`). The scripts call `tsx`, `tsc` and `node` directly, so they run on Node. Bun blocks `protobufjs`'s post-install notice; nothing needs it.
-- Node **22.13 or later** (declared in `engines`): `node:sqlite` only exists without a flag from 22.13. The TypeScript target is ES2024, which Node 22 supports in full. You'll see an ExperimentalWarning for `node:sqlite`.
+- Node **26 or later** (declared in `engines`): `node:sqlite` is stable on 26, so there is no ExperimentalWarning. The TypeScript target is ES2024; ES2025 stdlib (`Promise.try`, `RegExp.escape`) is available on 26 if wanted.
 - **Z.ai says the Coding Plan is "strictly limited to use within officially supported tools and products."** A personal agent is your own call to make against that; `https://api.z.ai/api/paas/v4` is the pay-as-you-go endpoint if you'd rather bill a balance.
 - **Why the Discord transport is hand-rolled.** Vercel's Chat SDK (`@chat-adapter/discord`) is the well-maintained package in this space and was evaluated: by default it drops a message that arrives while a handler is busy, truncates outgoing text at 2000 characters, requires the application's public key and a state adapter even for gateway-only use, and makes the privileged Message Content intent mandatory. It could be made to work, but every one of our needs was a workaround, so the transport uses `discord.js` directly (what Chat SDK uses underneath). `pi-durable-bot` ("Pots") is a complete alternative built on pi-durable with Discord and more; it's an app, not a library, and needs Node 24.
 - Both upstream Pi packages are experimental and may change between releases.

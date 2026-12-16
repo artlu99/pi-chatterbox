@@ -1,13 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Client, Message } from "discord.js";
-import { DISCORD_MAX_LENGTH, DiscordTransport, chunk, classify, stripBotMention, type Allow } from "./discord.js";
+import { GatewayIntentBits, MessageFlags } from "discord.js";
+import { wavWaveform } from "../audio.js";
+import { DISCORD_MAX_LENGTH, DiscordTransport, chunk, classify, describe, stripBotMention, type Allow } from "./discord.js";
 
 const OWNER = "owner-1";
 const BOT = "bot-1";
 
-const baseAllow: Allow = { botId: BOT, userIds: new Set([OWNER]), channelIds: new Set(), respondToChannel: false };
+const baseAllow: Allow = { botId: BOT, userIds: new Set([OWNER]), channelIds: new Set() };
 
 /** A discord.js Message, as far as the transport reads it. */
 function message(partial: {
@@ -18,6 +22,8 @@ function message(partial: {
 	channelId?: string;
 	dm?: boolean;
 	mentionsBot?: boolean;
+	/** The message sits in a thread whose parent channel has this id. */
+	threadOf?: string;
 	/** The transport starts the typing indicator on the message's own channel; tests pass a client channel here to observe it. */
 	channel?: unknown;
 }): Message {
@@ -27,7 +33,13 @@ function message(partial: {
 		content: partial.content,
 		channelId,
 		author: { id: partial.authorId ?? OWNER, bot: partial.bot ?? false, displayName: "Owner" },
-		channel: partial.channel ?? { id: channelId, isDMBased: () => partial.dm ?? true, sendTyping: async () => {} },
+		channel: partial.channel ?? {
+			id: channelId,
+			isDMBased: () => partial.dm ?? true,
+			isThread: () => partial.threadOf !== undefined,
+			parentId: partial.threadOf,
+			sendTyping: async () => {},
+		},
 		mentions: { has: (who: string) => (partial.mentionsBot ?? false) && who === BOT },
 	} as unknown as Message;
 }
@@ -59,8 +71,14 @@ test("classify: never answers bots, including itself (no bot loops)", () => {
 	assert.deepEqual(self, { ok: false, reason: "bot" });
 });
 
-test("classify: a channel allowlist applies to servers, never to DMs", () => {
+test("classify: a channel list makes the agent live in those channels: no mention needed, the rest is ignored", () => {
 	const allow: Allow = { ...baseAllow, channelIds: new Set(["room-1"]) };
+	// Every message in an allowed channel is answered, mention or not…
+	assert.ok(classify(message({ id: "m9", content: "no ping needed", dm: false, channelId: "room-1" }), allow).ok);
+	assert.ok(classify(message({ id: "m13", content: `<@${BOT}> pinged`, dm: false, channelId: "room-1", mentionsBot: true }), allow).ok);
+	// …and the allowlist still gates who…
+	assert.equal(classify(message({ id: "m10", content: "no ping", dm: false, channelId: "room-1", authorId: "stranger" }), allow).ok, false);
+	// …and no other server channel is listened to, mention included.
 	assert.deepEqual(
 		classify(message({ id: "m7", content: "x", dm: false, channelId: "room-2", mentionsBot: true }), allow),
 		{ ok: false, reason: "channel not allowed" },
@@ -68,11 +86,28 @@ test("classify: a channel allowlist applies to servers, never to DMs", () => {
 	assert.ok(classify(message({ id: "m8", content: "dm still works", channelId: "dm-9" }), allow).ok);
 });
 
-test("classify: opt-in, every message in an allowed channel is answered without a mention", () => {
-	const allow: Allow = { ...baseAllow, channelIds: new Set(["room-1"]), respondToChannel: true };
-	assert.ok(classify(message({ id: "m9", content: "no ping needed", dm: false, channelId: "room-1" }), allow).ok);
-	// …and the allowlist still gates who.
-	assert.equal(classify(message({ id: "m10", content: "no ping", dm: false, channelId: "room-1", authorId: "stranger" }), allow).ok, false);
+test("classify: a thread in an allowed channel is answered, a thread elsewhere is not", () => {
+	const allow: Allow = { ...baseAllow, channelIds: new Set(["room-1"]) };
+	assert.ok(classify(message({ id: "m14", content: "in a thread", dm: false, channelId: "thread-9", threadOf: "room-1" }), allow).ok);
+	assert.deepEqual(
+		classify(message({ id: "m15", content: "wrong parent", dm: false, channelId: "thread-9", threadOf: "room-2" }), allow),
+		{ ok: false, reason: "channel not allowed" },
+	);
+	// A plain channel is not its category even when the category's id is allowed:
+	// TextChannel.parentId is the category id, and only threads may match on it.
+	assert.deepEqual(
+		classify(
+			message({
+				id: "m16",
+				content: "category trap",
+				dm: false,
+				channelId: "room-2",
+				channel: { id: "room-2", isDMBased: () => false, isThread: () => false, parentId: "room-1" },
+			}),
+			allow,
+		),
+		{ ok: false, reason: "channel not allowed" },
+	);
 });
 
 test("classify: a bare @mention with no words is not a request", () => {
@@ -122,6 +157,8 @@ class FakeClient extends EventEmitter {
 	logins: string[] = [];
 	destroyed = 0;
 	sent: Array<{ channel: string; content: string }> = [];
+	/** Every channel.send call with its full options, voice bubbles included. */
+	readonly sendPayloads: Array<{ channel: string; options: { content?: string; flags?: unknown[]; files?: unknown } }> = [];
 	typingCalls: Record<string, number> = {};
 	readonly channels = { fetch: async (id: string) => this.channel(id) };
 	channel(id: string) {
@@ -129,7 +166,10 @@ class FakeClient extends EventEmitter {
 			id,
 			isDMBased: () => true, // the tests only ever use DM channels
 			isTextBased: () => true,
-			send: async ({ content }: { content: string }) => void this.sent.push({ channel: id, content }),
+			send: async (options: { content?: string }) => {
+				this.sendPayloads.push({ channel: id, options });
+				this.sent.push({ channel: id, content: options.content ?? "" });
+			},
 			sendTyping: async () => void (this.typingCalls[id] = (this.typingCalls[id] ?? 0) + 1),
 		};
 	}
@@ -144,7 +184,7 @@ class FakeClient extends EventEmitter {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function harness(extra: { client?: FakeClient; typingIntervalMs?: number; token?: string; allowedUserIds?: string[] } = {}) {
+function harness(extra: { client?: FakeClient; typingIntervalMs?: number; token?: string; allowedUserIds?: string[]; viaVoice?: boolean } = {}) {
 	const client = extra.client ?? new FakeClient();
 	const received: unknown[] = [];
 	let answer: () => Promise<string> | string = () => "done";
@@ -157,7 +197,9 @@ function harness(extra: { client?: FakeClient; typingIntervalMs?: number; token?
 	const start = () =>
 		transport.start(async (msg) => {
 			received.push(msg);
-			await transport.send(msg.chatId, await answer());
+			const text = await answer();
+			if (extra.viaVoice) await transport.sendVoice(msg.chatId, { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" }); // as deliverReply does on Discord
+			else await transport.send(msg.chatId, text);
 		});
 	return { client, received, transport, start, replyWith: (fn: () => Promise<string> | string) => void (answer = fn) };
 }
@@ -247,6 +289,80 @@ test("transport: with two runs in one chat, typing stops only when the last repl
 	await h.transport.stop();
 });
 
+/** A minimal silent 16-bit mono PCM WAV of `seconds` at 24 kHz, as the TTS service would return. */
+function wavBytes(seconds: number): Uint8Array {
+	const dataBytes = 24_000 * 2 * seconds;
+	const header = Buffer.alloc(44);
+	header.write("RIFF", 0);
+	header.writeUInt32LE(36 + dataBytes, 4);
+	header.write("WAVE", 8);
+	header.write("fmt ", 12);
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20);
+	header.writeUInt16LE(1, 22);
+	header.writeUInt32LE(24_000, 24);
+	header.writeUInt32LE(48_000, 28);
+	header.writeUInt16LE(2, 32);
+	header.writeUInt16LE(16, 34);
+	header.write("data", 36);
+	header.writeUInt32LE(dataBytes, 40);
+	return new Uint8Array(Buffer.concat([header, Buffer.alloc(dataBytes)]));
+}
+
+test("transport: sendVoice sends the voice bubble with duration and waveform metadata", async () => {
+	// A fake ffmpeg that consumes the WAV and produces an OGG-looking byte or two.
+	const bin = mkdtempSync(join("/tmp/opencode", "ffmpeg-fake-"));
+	writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\ncat > /dev/null\nprintf OGGDATA\n", { mode: 0o755 });
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	try {
+		const client = new FakeClient();
+		const h = harness({ client });
+		await h.start();
+		await h.transport.sendVoice("dm-1", { data: wavBytes(2), mimeType: "audio/wav", name: "reply.wav" });
+		assert.equal(client.sendPayloads.length, 1);
+		const { options } = client.sendPayloads[0]!;
+		assert.deepEqual(options.flags, [MessageFlags.IsVoiceMessage]);
+		const file = (options.files as Array<Record<string, unknown>>)[0]!;
+		assert.equal(file.name, "voice-message.ogg");
+		assert.equal(file.duration, 2);
+		assert.equal(file.waveform, Buffer.from(wavWaveform(wavBytes(2))!).toString("base64"));
+		await h.transport.stop();
+	} finally {
+		process.env.PATH = savedPath;
+		rmSync(bin, { recursive: true, force: true });
+	}
+});
+
+test("transport: a voice reply ends the typing indicator too, although no text send() follows it", async () => {
+	// Same fake ffmpeg as above: only the typing calls matter here, not the conversion.
+	const bin = mkdtempSync(join("/tmp/opencode", "ffmpeg-fake-"));
+	writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\ncat > /dev/null\nprintf OGGDATA\n", { mode: 0o755 });
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	const client = new FakeClient();
+	const h = harness({ client, typingIntervalMs: 5, viaVoice: true });
+	try {
+		const gate = Promise.withResolvers<string>();
+		h.replyWith(() => gate.promise);
+		await h.start();
+		client.emit("messageCreate", message({ id: "m1", content: "speak to me", channel: client.channel("dm-1") }));
+		await sleep(30);
+		assert.ok((client.typingCalls["dm-1"] ?? 0) >= 2, "typing while the agent works");
+		gate.resolve("late reply");
+		for (let i = 0; i < 200 && client.sendPayloads.length === 0; i++) await sleep(10); // until the voice bubble is out
+		await sleep(10);
+		assert.equal(client.sendPayloads.length, 1);
+		const atReply = client.typingCalls["dm-1"];
+		await sleep(60);
+		assert.equal(client.typingCalls["dm-1"], atReply, "no typing after the voice reply was sent");
+	} finally {
+		await h.transport.stop(); // on a failed assertion too: the typing timer would keep the test process alive
+		process.env.PATH = savedPath;
+		rmSync(bin, { recursive: true, force: true });
+	}
+});
+
 test("transport: stop() closes the gateway and nothing is delivered after it", async () => {
 	const h = harness();
 	await h.start();
@@ -261,6 +377,20 @@ test("transport: refuses to exist without a token or without an allowlist", () =
 	assert.throws(() => new DiscordTransport({ token: "  ", allowedUserIds: [OWNER] }), /DISCORD_BOT_TOKEN/);
 	assert.throws(() => new DiscordTransport({ token: "t", allowedUserIds: [] }), /DISCORD_ALLOWED_USER_IDS/);
 	assert.throws(() => new DiscordTransport({ token: "t", allowedUserIds: [" ", ""] }), /DISCORD_ALLOWED_USER_IDS/);
+});
+
+test("transport: configured channels request the Message Content intent, the fallback does not", () => {
+	const clientOf = (t: DiscordTransport) => (t as unknown as { client: Client }).client.options.intents;
+	assert.ok(clientOf(new DiscordTransport({ token: "t", allowedUserIds: [OWNER], allowedChannelIds: ["room-1"] })).has(GatewayIntentBits.MessageContent));
+	assert.ok(!clientOf(new DiscordTransport({ token: "t", allowedUserIds: [OWNER] })).has(GatewayIntentBits.MessageContent));
+});
+
+test("describe: the gateway's uncoded disallowed-intents error gets plain words", () => {
+	// The portal-toggle refusal arrives as a bare Error: no code, only the message.
+	const plain = describe(new Error("Used disallowed intents"));
+	assert.match(plain.message, /Message Content Intent/);
+	assert.match(plain.message, /DISCORD_ALLOWED_CHANNEL_IDS/);
+	assert.equal(describe(new Error("Used an invalid API version")).message, "Used an invalid API version"); // others pass through
 });
 
 test("transport: a rejected login is reported in plain words", async () => {

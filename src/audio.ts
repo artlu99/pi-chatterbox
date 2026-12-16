@@ -70,3 +70,53 @@ export function wavDuration(wav: Uint8Array): number | undefined {
 	}
 	return undefined;
 }
+
+/**
+ * A 256-bucket amplitude profile of a WAV — the `waveform` metadata Discord's voice bubble
+ * renders. The max of |sample| per bucket, normalized so the loudest bucket is 255. Reads the
+ * bytes that actually arrived (PocketTTS's streamed placeholder sizes, as in `wavDuration`).
+ * `undefined` when the bytes aren't 16-bit PCM WAV we understand — callers then omit it.
+ */
+export function wavWaveform(wav: Uint8Array): Uint8Array | undefined {
+	try {
+		const ascii = (from: number, length: number): string =>
+			Array.from(wav.slice(from, from + length), (b) => String.fromCharCode(b)).join("");
+		const u32 = (from: number): number => wav[from]! | (wav[from + 1]! << 8) | (wav[from + 2]! << 16) | (wav[from + 3]! << 24);
+		const u16 = (from: number): number => wav[from]! | (wav[from + 1]! << 8);
+		if (ascii(0, 4) !== "RIFF" || ascii(8, 4) !== "WAVE") return undefined;
+		let bitsPerSample: number | undefined;
+		let audio: { start: number; end: number } | undefined;
+		for (let offset = 12; offset + 8 <= wav.length; ) {
+			const id = ascii(offset, 4);
+			const size = u32(offset + 4) >>> 0;
+			const bodyStart = offset + 8;
+			if (id === "fmt " && bodyStart + 16 <= wav.length) bitsPerSample = u16(bodyStart + 14);
+			if (id === "data") {
+				const bytes = Math.max(0, Math.min(size, wav.length - bodyStart));
+				audio = { start: bodyStart, end: bodyStart + bytes };
+				break;
+			}
+			if (size > wav.length - offset) break; // corrupt or placeholder size on a non-data chunk
+			offset += 8 + size + (size % 2);
+		}
+		if (bitsPerSample !== 16 || !audio) return undefined;
+		const samples = Math.floor((audio.end - audio.start) / 2);
+		const heights = new Uint16Array(256);
+		let peak = 0;
+		if (samples > 0) {
+			const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+			for (let i = 0; i < samples; i++) {
+				const sample = Math.abs(view.getInt16(audio.start + i * 2, true));
+				const bucket = Math.floor((i * 256) / samples);
+				if (sample > heights[bucket]) heights[bucket] = sample;
+				if (sample > peak) peak = sample;
+			}
+		}
+		const profile = new Uint8Array(256);
+		for (let bucket = 0; bucket < 256; bucket++) profile[bucket] = peak > 0 ? Math.round((heights[bucket] / peak) * 255) : 0;
+		return profile;
+	} catch {
+		// A malformed file just means "no waveform metadata".
+	}
+	return undefined;
+}

@@ -7,7 +7,7 @@ import {
 	PermissionsBitField,
 	type Message,
 } from "discord.js";
-import { wavDuration, wavToOpusOgg } from "../audio.js";
+import { wavDuration, wavToOpusOgg, wavWaveform } from "../audio.js";
 import type { InboundMessage, Transport, VoiceAudio } from "./types.js";
 
 /** Discord rejects message content longer than this many characters. */
@@ -20,13 +20,13 @@ export interface DiscordOptions {
 	 * shell commands on this machine, so whoever can message it can use them.
 	 */
 	allowedUserIds: readonly string[];
-	/** Serve only these channel ids (DMs are always served). Empty: every channel. */
-	allowedChannelIds?: readonly string[];
 	/**
-	 * Also answer every message in `allowedChannelIds`, without an @mention. Requests the
-	 * privileged Message Content intent, which must also be enabled in the Developer Portal.
+	 * The channels the agent lives in: every message in one of them is answered (mention or
+	 * not), and every other server channel is ignored. DMs are always served. Unset: DMs and
+	 * @mentions anywhere. Requests the privileged Message Content intent, which must also be
+	 * enabled in the Developer Portal.
 	 */
-	messageContent?: boolean;
+	allowedChannelIds?: readonly string[];
 	/** Injected by tests; defaults to a real discord.js client. */
 	client?: Client;
 	/** How often to refresh the "typing" indicator; 0 turns it off. Default 9s (Discord shows one call for 10s). */
@@ -37,8 +37,11 @@ export interface DiscordOptions {
 export interface Allow {
 	botId: string;
 	userIds: ReadonlySet<string>;
+	/**
+	 * Configured channels: the agent answers every message there — a thread hanging off one
+	 * counts too — and ignores every other server channel. Empty: DMs and @mentions anywhere.
+	 */
 	channelIds: ReadonlySet<string>;
-	respondToChannel: boolean;
 }
 
 export type Verdict = { readonly ok: true; readonly message: InboundMessage } | { readonly ok: false; readonly reason: string };
@@ -50,16 +53,25 @@ export function stripBotMention(content: string, botId: string): string {
 }
 
 /**
- * Decide whether a message is for the agent, and shape it if so. A message is for the agent
- * when it is a DM, or it @mentions the bot, or (opt-in) it is in an allowlisted channel.
+ * Decide whether a message is for the agent, and shape it if so. With channels configured,
+ * any message in one of them counts — a thread hanging off one too — and nothing else on a
+ * server does. Otherwise: a DM or an @mention. Either way, only allowlisted users get through.
  */
 export function classify(message: Message, allow: Allow): Verdict {
 	if (message.author.bot || message.author.id === allow.botId) return { ok: false, reason: "bot" };
 	const dm = message.channel.isDMBased();
-	const inAllowedChannel = allow.channelIds.has(message.channelId);
-	const addressed = dm || message.mentions.has(allow.botId) || (allow.respondToChannel && inAllowedChannel);
-	if (!addressed) return { ok: false, reason: "not addressed" };
-	if (!dm && allow.channelIds.size > 0 && !inAllowedChannel) return { ok: false, reason: "channel not allowed" };
+	if (dm || allow.channelIds.size === 0) {
+		// DMs are always served; with no channel list, an @mention from anywhere is for the agent.
+		if (!dm && !message.mentions.has(allow.botId)) return { ok: false, reason: "not addressed" };
+	} else {
+		// Channel mode: every message in a configured channel is for the agent, mention or not.
+		// A thread's own id is its channelId, so the parent channel decides. (A plain channel's
+		// parentId is its category, which must not match.)
+		const inAllowed =
+			allow.channelIds.has(message.channelId) ||
+			(message.channel.isThread() && allow.channelIds.has(message.channel.parentId ?? ""));
+		if (!inAllowed) return { ok: false, reason: "channel not allowed" };
+	}
 	if (!allow.userIds.has(message.author.id)) return { ok: false, reason: "user not allowed" };
 	const text = stripBotMention(message.content, allow.botId);
 	if (!text) return { ok: false, reason: "empty" };
@@ -98,15 +110,22 @@ export function chunk(text: string, maxLength = DISCORD_MAX_LENGTH): string[] {
 
 /** Turn discord.js's errors into the message a person needs. */
 export function describe(error: unknown): Error {
-	const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
+	const { code, status, message } = (error ?? {}) as { code?: unknown; status?: unknown; message?: unknown };
+	const text = typeof message === "string" ? message : "";
 	if (code === DiscordjsErrorCodes.TokenInvalid || code === DiscordjsErrorCodes.TokenMissing || status === 401) {
 		return new Error("Discord rejected DISCORD_BOT_TOKEN. Reset the token in the Developer Portal (Bot → Reset Token) and update .env.", {
 			cause: error,
 		});
 	}
-	if (code === DiscordjsErrorCodes.DisallowedIntents || code === DiscordjsErrorCodes.InvalidIntents) {
+	// The gateway's own refusal (portal toggle off) arrives as a bare Error without a code —
+	// only the message identifies it.
+	if (
+		code === DiscordjsErrorCodes.DisallowedIntents ||
+		code === DiscordjsErrorCodes.InvalidIntents ||
+		/disallowed intents|invalid intents/i.test(text)
+	) {
 		return new Error(
-			'Discord refused the gateway intents: enable "Message Content Intent" under Privileged Gateway Intents on the Bot page of the Developer Portal, or unset DISCORD_MESSAGE_CONTENT to run without it.',
+			'Discord refused the gateway intents: enable "Message Content Intent" under Privileged Gateway Intents on the Bot page of the Developer Portal, or remove DISCORD_ALLOWED_CHANNEL_IDS from .env to run without it.',
 			{ cause: error },
 		);
 	}
@@ -145,12 +164,15 @@ export class DiscordTransport implements Transport {
 			);
 		}
 		const channelIds = new Set((options.allowedChannelIds ?? []).map((id) => id.trim()).filter(Boolean));
-		this.allow = { botId: "", userIds, channelIds, respondToChannel: options.messageContent === true && channelIds.size > 0 };
+		this.allow = { botId: "", userIds, channelIds };
 
 		// Least privilege by default: DMs and @mentions carry their content without the
-		// privileged Message Content intent, so it is requested only when asked for.
+		// privileged Message Content intent. Channel mode needs it — without the intent,
+		// non-mention messages arrive with empty content — so it is requested whenever
+		// channels are configured. Not enabled on the Developer Portal, login fails and
+		// describe() explains.
 		const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages];
-		if (options.messageContent) intents.push(GatewayIntentBits.MessageContent);
+		if (channelIds.size > 0) intents.push(GatewayIntentBits.MessageContent);
 		this.client = options.client ?? new Client({ intents });
 		this.typingIntervalMs = options.typingIntervalMs ?? TYPING_MS - 1_000;
 	}
@@ -160,7 +182,6 @@ export class DiscordTransport implements Transport {
 			token: process.env.DISCORD_BOT_TOKEN,
 			allowedUserIds: idList(process.env.DISCORD_ALLOWED_USER_IDS),
 			allowedChannelIds: idList(process.env.DISCORD_ALLOWED_CHANNEL_IDS),
-			messageContent: process.env.DISCORD_MESSAGE_CONTENT === "1",
 		});
 	}
 
@@ -174,8 +195,11 @@ export class DiscordTransport implements Transport {
 				PermissionsBitField.Flags.SendMessages,
 				PermissionsBitField.Flags.EmbedLinks,
 				PermissionsBitField.Flags.ReadMessageHistory,
+				PermissionsBitField.Flags.AttachFiles, // voice replies are attachments
 			]).bitfield.toString();
 			console.log(`discord: logged in as ${bot?.tag ?? bot?.id}${bot ? ` (${bot.id})` : ""}`);
+			const channels = this.allow.channelIds.size;
+			console.log(`discord: answering DMs${channels > 0 ? ` and every message in ${channels} configured channel(s), ignoring the rest` : " and @mentions"}`);
 			// The bot's user id is its application id, which is all an invite link needs.
 			console.log(`discord: invite it to a server with https://discord.com/oauth2/authorize?client_id=${bot?.id}&scope=bot&permissions=${permissions}`);
 		});
@@ -204,13 +228,16 @@ export class DiscordTransport implements Transport {
 	}
 
 	/**
-	 * Voice reply: the TTS service's WAV → OGG/Opus (ffmpeg) → a Discord voice message.
+	 * Voice reply: the TTS service's WAV → OGG/Opus (ffmpeg) → a Discord voice message,
+	 * carrying duration and waveform metadata so the bubble renders its real shape.
 	 * Without ffmpeg the plain WAV is attached as a regular file instead (it plays, minus the bubble).
 	 */
 	async sendVoice(chatId: string, audio: VoiceAudio): Promise<void> {
+		this.typingDone(chatId); // voice-first replies never reach send(): the typing indicator ends here
 		const channel = await this.client.channels.fetch(chatId);
 		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
 		const duration = wavDuration(audio.data);
+		const waveform = wavWaveform(audio.data);
 		try {
 			const ogg = await wavToOpusOgg(audio.data);
 			await channel.send({
@@ -221,6 +248,7 @@ export class DiscordTransport implements Transport {
 						name: "voice-message.ogg",
 						description: "Voice reply",
 						...(duration !== undefined ? { duration } : {}),
+						...(waveform !== undefined ? { waveform: Buffer.from(waveform).toString("base64") } : {}),
 					},
 				],
 			});

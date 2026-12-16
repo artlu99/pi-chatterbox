@@ -7,13 +7,29 @@ import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
-import { isRetryableAssistantError, type Api, type Model, type ThinkingLevel } from "@earendil-works/pi-ai";
-import { createCompressor, openMemory, type Memory } from "pi-optchat/core";
+import { isRetryableAssistantError, type Api, type AssistantMessage, type Model, type ThinkingLevel } from "@earendil-works/pi-ai";
+import { createCompressor, openMemory, type Compressor, type Memory } from "pi-optchat/core";
 import { optchat, SqliteStore, type Read } from "pi-optchat/durable";
+import { waitForMemory } from "./readiness.js";
+import { createSummarizer } from "./summarize.js";
 import { Persona, type PersonaLayer } from "./persona.js";
 import { createAppModels } from "./providers.js";
 
 const ctx: Context = BACKGROUND_CONTEXT;
+
+/**
+ * COMPACT's tuning — for the one input that still uses it: a message with images, whose task
+ * attaches them to the request. Everything textual goes through `src/summarize.ts` instead.
+ *
+ * On Z.ai's Coding Plan these are code constants, not env knobs (the env knobs left 2026-12-15):
+ * Z.ai forces thinking on GLM-5.x and cannot be disabled — "off" only omits the `thinking`
+ * field and the server thinks anyway; a level's `budget_tokens` is ignored and merely inflates
+ * the max_tokens arithmetic. COMPACT's rules make a merge think 25,000–41,000 output tokens
+ * (measured 2026-12-16 on the real root merge), so its cap must sit above that — 32768 does;
+ * at 8192 every big merge was cut off and retried, 23 refusals in 8 h, none completed.
+ */
+const COMPACTOR_REASONING: ThinkingLevel | "off" = "off";
+const COMPACTOR_MAX_TOKENS = 32768;
 
 /** Prefix of the prompt section keys that come from persona files (see `Persona.extension()`). */
 const PERSONA_KEY = "persona/";
@@ -31,8 +47,6 @@ export interface AgentOptions {
 	model: ModelSpec;
 	/** Model that writes OptChat's summary lines; defaults to the main model. */
 	compactor?: ModelSpec;
-	/** Compactor thinking level; defaults to "medium" (Pi's default). */
-	compactorReasoning?: ThinkingLevel;
 	/** The three persona layers (SOUL.md, IDENTITY.md, ROLE.md) that lead the prompt. */
 	persona: Persona;
 	/** Extra instructions, rendered after every section (so after the persona and the tool and memory docs). Unset means none. */
@@ -43,6 +57,12 @@ export interface AgentOptions {
 	search?: boolean;
 	/** How long shutdown waits for pending summaries before giving up (they resume next start). */
 	settleMs?: number;
+	/** Summary builds in flight at once (pi-optchat `jobs`, default 8). Lower this to spread the small compactor calls over time — each counts against the plan's requests-per-minute limit, not just its token quota. */
+	summaryJobs?: number;
+	/** How long a failed summary waits before its retry (pi-optchat `retryMs`, default 10 s). Raising this calms a saturated requests-per-minute limit. */
+	summaryRetryMs?: number;
+	/** How long boot waits for the memory's backlog before coming online anyway; default 5 min, 0 waits forever. */
+	readyTimeoutMs?: number;
 }
 
 /** Text of an assistant entry, joining its text blocks. */
@@ -162,13 +182,30 @@ export class Agent {
 	): Promise<Agent> {
 		const storage = await SqliteStorage.open(db);
 		const { models, compactor } = resolved;
-		const compress = createCompressor({
-			model: () => ({ model: compactor, reasoning: opts.compactorReasoning ?? "medium", stream: models.streamSimple.bind(models) }),
+		const onUsage = (reply: AssistantMessage) => {
+			// Rate-limited attempts report zero usage; logging those would scroll on every retry (the
+			// memory retries pending summaries). Real failures surface via the warn callback.
+			if (reply.usage?.totalTokens) console.debug(`[optchat] summary usage ${JSON.stringify(reply.usage)}`);
+		};
+		// Text goes through the plain-prompt summarizer: on glm-5.3-flash a root merge costs it
+		// ~1,400–2,700 output tokens in ~18 s, where COMPACT's rules cost 25,000–41,000 in 4–9 min
+		// (src/summarize.ts has the measurements). COMPACT stays for the one input it is still
+		// needed for — a message with images, which its task attaches to the request.
+		const withImages = createCompressor({
+			model: () => ({
+				model: compactor,
+				reasoning: COMPACTOR_REASONING === "off" ? undefined : COMPACTOR_REASONING,
+				stream: (model, context, options) => models.streamSimple(model, context, { ...options, maxTokens: COMPACTOR_MAX_TOKENS }),
+			}),
 			retryable: isRetryableAssistantError,
-			onUsage: (reply) => console.debug(`[optchat] summary usage ${JSON.stringify(reply.usage)}`),
+			onUsage,
 		});
+		const summarize = createSummarizer({ model: compactor, stream: models, onUsage });
+		const compress: Compressor = (input, signal) => (input.images.length > 0 ? withImages(input, signal) : summarize(input, signal));
 		const memory = await openMemory(new SqliteStore(db, read), compress, {
 			warn: (warning) => console.warn(`[optchat] ${warning}`),
+			jobs: opts.summaryJobs,
+			retryMs: opts.summaryRetryMs,
 		});
 		let harness: Harness | undefined;
 		try {
@@ -226,6 +263,10 @@ export class Agent {
 			// An unset `SYSTEM_PROMPT` means none: clear whatever an earlier start stored.
 			if (agent.instructions !== opts.instructions) change.instructions = opts.instructions ?? null;
 			if (Object.keys(change).length > 0) await root.configure(change, ctx);
+
+			// Come online only once the memory's view is ready (or the wait is capped): a turn that
+			// lands mid-backlog would otherwise sit behind the summary builds, typing for minutes.
+			await waitForMemory(memory, { timeoutMs: opts.readyTimeoutMs ?? 300_000, log: console.log });
 
 			return new Agent(harness, root, memory, detach, opts);
 		} catch (error) {
