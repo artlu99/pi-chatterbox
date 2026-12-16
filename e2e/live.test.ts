@@ -1,0 +1,186 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { MessageFlags } from "discord.js";
+import { OWNER_ID, STRANGER_ID, REPO_ROOT, FakeDiscord, FakeModelServer, FakeTts, rmProfile, spawnBot, until } from "./fakes.js";
+
+/** Every inbound message is summarized after the turn (over 512 bytes, the tree builds from it). */
+const longMessage = (topic: string) =>
+	`${topic} — this is a long message so the memory pipeline has real work: it must be logged, summarized by the ` +
+	`compactor model, and merged into the summary tree before the next turn's request is allowed to reach the model. ` +
+	"The weather is lovely today, the meeting is at three, and the groceries are bread, milk, onions and coffee beans. " +
+	"More filler to cross the five-hundred-twelve-byte line comfortably: the router firmware is old, the ssh key was rotated " +
+	"last week, and the piano needs tuning before the end of the month. Please acknowledge all of this.";
+
+const cursorFile = (profile: string) => join(REPO_ROOT, "data", "profiles", profile, "delivery-cursor.json");
+
+interface Fakes {
+	model: FakeModelServer;
+	discord: FakeDiscord;
+	tts?: FakeTts;
+}
+
+async function startFakes(withTts: boolean): Promise<Fakes> {
+	const model = new FakeModelServer();
+	const discord = new FakeDiscord();
+	const tts = withTts ? new FakeTts() : undefined;
+	await Promise.all([model.start(), discord.start(), tts?.start() ?? Promise.resolve()]);
+	return { model, discord, tts };
+}
+
+async function closeFakes(fakes: Fakes): Promise<void> {
+	await Promise.all([fakes.model.close(), fakes.discord.close(), fakes.tts?.close() ?? Promise.resolve()]);
+}
+
+test("e2e: a full turn over a fake Discord — allowlist, reply, memory pipeline, durable cursor, lock, shutdown", { timeout: 150_000 }, async () => {
+	const profile = "e2e-text";
+	rmProfile(profile);
+	const { model, discord } = await startFakes(false);
+	const bot = spawnBot({ profile, modelPort: model.port, discordPort: discord.port });
+	try {
+		await bot.waitUp();
+		await until(() => discord.identifies >= 1, "the gateway IDENTIFY");
+		assert.match(bot.output, /delivery: cutover — 0 prior repl(y|ies) marked delivered/);
+
+		// A stranger's DM never reaches the agent: no typing, no model request, a named refusal.
+		discord.sendDm(STRANGER_ID, "let me run something");
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.deepEqual(discord.typingCalls, []);
+		assert.equal(model.chatRequests.length, 0);
+		assert.match(bot.output, /not in DISCORD_ALLOWED_USER_IDS/);
+
+		// Turn 1: the message goes through the real harness to the fake model, the reply comes
+		// back through the durable journal and the delivery sweep, as a Discord message.
+		model.chatReply = () => "REPLY-ONE";
+		model.summaryReply = "MEM-ONE owner reported the meeting time and the grocery list";
+		discord.sendDm(OWNER_ID, longMessage("Remember these errands"));
+		await until(() => discord.textMessages.length === 1, "turn 1's reply");
+		assert.deepEqual(discord.textMessages.map((m) => m.content), ["REPLY-ONE"]);
+		assert.ok(discord.typingCalls.length >= 1, "typing while the agent worked");
+
+		// What the model was asked: the real prompt, built by the real wiring.
+		assert.equal(model.chatRequests.length, 1);
+		const request = model.chatRequests[0]!;
+		assert.equal(request.model, "glm-5.4");
+		assert.match(JSON.stringify(request), /Channel: Discord/); // the transport's turn context
+		assert.match(JSON.stringify(request.messages), /Remember these errands/); // the inbound text
+
+		// The memory pipeline runs for real: the settled message is summarized by the compactor…
+		await until(() => model.summaryRequests.length >= 1, "the summarizer request");
+
+		// …and turn 2 is gated on it: its request only reaches the model once turn 1's summary
+		// line is in the view, so the canned summary must appear in the prompt.
+		model.chatReply = () => "REPLY-TWO";
+		discord.sendDm(OWNER_ID, longMessage("Second errand"));
+		await until(() => discord.textMessages.length === 2, "turn 2's reply");
+		assert.equal(model.chatRequests.length, 2);
+		assert.match(JSON.stringify(model.chatRequests[1]!), /MEM-ONE/);
+
+		// The journal's cursor moved past both deliveries.
+		const cursor = JSON.parse(readFileSync(cursorFile(profile), "utf8")) as { lastDelivered: number };
+		assert.ok(cursor.lastDelivered >= 1, `cursor ${JSON.stringify(cursor)}`);
+
+		// The one-process rule, live: a second boot on this profile refuses, naming the holder.
+		const second = spawnBot({ profile, modelPort: model.port, discordPort: discord.port });
+		const secondCode = await second.exited;
+		assert.notEqual(secondCode, 0);
+		assert.match(second.output, /refusing to start/);
+		assert.match(second.output, /already held by pid/);
+
+		// Graceful shutdown.
+		const code = await bot.stop();
+		assert.equal(code, 0);
+		assert.match(bot.output, /stopping transport/);
+	} finally {
+		await bot.stop().catch(() => {}); // no-op when the test already stopped it
+		await closeFakes({ model, discord });
+		rmProfile(profile);
+	}
+});
+
+test("e2e: voice replies — a spoken bubble when the gate allows it, text when it does not", { timeout: 120_000 }, async () => {
+	const profile = "e2e-voice";
+	rmProfile(profile);
+	const { model, discord, tts } = await startFakes(true);
+	const bot = spawnBot({ profile, modelPort: model.port, discordPort: discord.port, ttsUrl: `http://127.0.0.1:${tts!.port}` });
+	try {
+		await bot.waitUp();
+		assert.match(bot.output, /voice replies: on/);
+		await until(() => discord.identifies >= 1, "the gateway IDENTIFY");
+
+		// A plain-prose reply passes the voice gate and ships as one OGG voice bubble.
+		const spoken = "This reply is plain spoken prose, short and clean.";
+		model.chatReply = () => spoken;
+		discord.sendDm(OWNER_ID, longMessage("Say something for the record"));
+		await until(() => discord.voiceMessages.length === 1, "the voice bubble");
+		assert.match(JSON.stringify(model.chatRequests[0]!), /Voice replies are on/); // the TTS context reached the prompt
+		const voice = discord.voiceMessages[0]!;
+		assert.equal(voice.filename, "voice-message.ogg");
+		assert.equal(voice.bytes.subarray(0, 4).toString(), "OggS"); // real ffmpeg output
+		const flags = Number(voice.payload.flags ?? 0);
+		assert.ok(flags & MessageFlags.IsVoiceMessage, `payload flags name a voice message: ${flags}`);
+		const meta = (voice.payload.attachments as Array<Record<string, unknown>> | undefined)?.[0];
+		// discord.js carries the duration/waveform the transport computed; it rounds the seconds itself.
+		assert.ok(typeof meta?.duration_secs === "number", `attachment duration metadata: ${JSON.stringify(meta)}`);
+		assert.ok(typeof meta?.waveform === "string" && meta.waveform.length > 100, "attachment waveform");
+		assert.equal(discord.textMessages.length, 0, "voice-first: no text duplicate");
+		assert.deepEqual(tts!.spoken, [spoken]); // exactly the reply, Markdown-stripped
+
+		// A reply with a link is gated to text instead — the fallback, never both.
+		model.chatReply = () => "See https://example.com/one for the details.";
+		discord.sendDm(OWNER_ID, longMessage("Now give me a link"));
+		await until(() => discord.textMessages.length === 1, "the gated text reply");
+		assert.match(discord.textMessages[0]!.content, /https:\/\/example\.com\/one/);
+		assert.equal(discord.voiceMessages.length, 1, "still only the one voice bubble");
+
+		const code = await bot.stop();
+		assert.equal(code, 0);
+	} finally {
+		await bot.stop().catch(() => {});
+		await closeFakes({ model, discord, tts });
+		rmProfile(profile);
+	}
+});
+
+test("e2e: an answer committed but undelivered ships from the journal on the next boot", { timeout: 180_000 }, async () => {
+	const profile = "e2e-restart";
+	rmProfile(profile);
+	const { model, discord } = await startFakes(false);
+	discord.failSends = true; // Discord is down: sends fail with 500s
+	const bot1 = spawnBot({ profile, modelPort: model.port, discordPort: discord.port });
+	try {
+		await bot1.waitUp();
+		await until(() => discord.identifies >= 1, "the gateway IDENTIFY");
+		model.chatReply = () => "RESTART-REPLY";
+		discord.sendDm(OWNER_ID, longMessage("Tell me something I can keep"));
+		await until(() => model.chatRequests.length >= 1, "the model request (the answer is committed)");
+		await until(() => discord.failedMessagePosts.length >= 1, "the failed delivery attempt");
+
+		const code1 = await bot1.stop();
+		assert.equal(code1, 0);
+		assert.equal(discord.textMessages.length, 0, "nothing was delivered while Discord was down");
+
+		// Discord is back; the new boot's sweep walks the journal past the cursor and delivers.
+		discord.failSends = false;
+		const bot2 = spawnBot({ profile, modelPort: model.port, discordPort: discord.port });
+		await bot2.waitUp();
+		await until(() => discord.identifies >= 2, "the restart's gateway IDENTIFY");
+		assert.ok(!/delivery: cutover/.test(bot2.output), "the restart must not re-baseline the cursor");
+		await until(() => discord.textMessages.length >= 1, "the redelivered reply");
+		assert.deepEqual(discord.textMessages.map((m) => m.content), ["RESTART-REPLY"]);
+
+		// And the agent carries on normally after the restart.
+		model.chatReply = () => "POST-RESTART-REPLY";
+		discord.sendDm(OWNER_ID, longMessage("One more after the restart"));
+		await until(() => discord.textMessages.length === 2, "the post-restart reply");
+		assert.equal(discord.textMessages[1]!.content, "POST-RESTART-REPLY");
+
+		const code2 = await bot2.stop();
+		assert.equal(code2, 0);
+	} finally {
+		await bot1.stop().catch(() => {});
+		await closeFakes({ model, discord });
+		rmProfile(profile);
+	}
+});

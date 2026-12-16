@@ -1,0 +1,432 @@
+/**
+ * The e2e harness: the real `src/index.ts` run as a child process, pointed by env at three
+ * in-process fakes — a fake Z.ai (Anthropic Messages SSE on `ZAI_ANTHROPIC_BASE_URL`), a fake
+ * Discord (REST and gateway WebSocket on one port, reached via `DISCORD_API_BASE`; the
+ * gateway URL comes from the fake's `/gateway/bot` answer), and a fake PocketTTS.
+ * Everything between them is the production stack: discord.js, the durable journal, the
+ * memory pipeline, the delivery sweep.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer, type WebSocket } from "ws";
+
+export const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+const BOT_ID = "900000000000000001";
+export const OWNER_ID = "900000000000000002";
+export const STRANGER_ID = "900000000000000003";
+const DM_CHANNEL_ID = "900000000000000010";
+
+const BOT_USER = { id: BOT_ID, username: "juno-e2e", discriminator: "0001", global_name: "juno-e2e", bot: true, avatar: null, public_flags: 0 };
+const OWNER_USER = { id: OWNER_ID, username: "owner-e2e", discriminator: "0002", global_name: "owner-e2e", bot: false, avatar: null, public_flags: 0 };
+
+export const SUMMARIZER_PROMPT_PREFIX = "You write summaries for an agent's memory.";
+
+/** A minimal silent 16-bit mono PCM WAV of `seconds` at 24 kHz, as the TTS service would return. */
+export function wavBytes(seconds: number): Buffer {
+	const dataBytes = Math.round(24_000 * 2 * seconds);
+	const header = Buffer.alloc(44);
+	header.write("RIFF", 0);
+	header.writeUInt32LE(36 + dataBytes, 4);
+	header.write("WAVE", 8);
+	header.write("fmt ", 12);
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20);
+	header.writeUInt16LE(1, 22);
+	header.writeUInt32LE(24_000, 24);
+	header.writeUInt32LE(48_000, 28);
+	header.writeUInt16LE(2, 32);
+	header.writeUInt16LE(16, 34);
+	header.write("data", 36);
+	header.writeUInt32LE(dataBytes, 40);
+	return Buffer.concat([header, Buffer.alloc(dataBytes)]);
+}
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+	return new Promise((resolve, reject) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => resolve(Buffer.concat(chunks)));
+		req.on("error", reject);
+	});
+}
+
+/** Parse a multipart/form-data body via undici, exactly as the real senders (discord.js, fetch FormData) are parsed. */
+async function readForm(req: IncomingMessage): Promise<FormData> {
+	const request = new Request("http://e2e.local/", {
+		method: "POST",
+		headers: { "content-type": req.headers["content-type"] ?? "" },
+		body: req as unknown as ReadableStream,
+		// @ts-expect-error undici's streaming-body init, not in the DOM types
+		duplex: "half",
+	});
+	return request.formData();
+}
+
+function json(res: ServerResponse, status: number, body: unknown): void {
+	res.writeHead(status, { "content-type": "application/json" });
+	res.end(JSON.stringify(body));
+}
+
+/** Poll until `fn()` is true, with the process output attached to failures when given. */
+export async function until(fn: () => boolean, what: string, timeoutMs = 30_000, output?: () => string): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!fn()) {
+		if (Date.now() > deadline) {
+			throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}${output ? `\n--- process output ---\n${output()}` : ""}`);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+}
+
+/**
+ * Fake Z.ai: POST /v1/messages (the one path the Anthropic SDK hits) answered with a canned
+ * SSE stream — a thinking block and a text block, like the real endpoint's. Requests are
+ * routed by their system prompt: pi-optchat's summarizer opens with its own sentence
+ * (src/summarize.ts), everything else is a chat turn.
+ */
+export class FakeModelServer {
+	readonly server: Server;
+	readonly port!: number;
+	/** Every chat request body, in arrival order. */
+	readonly chatRequests: Array<Record<string, unknown>> = [];
+	/** Every summarizer request body, in arrival order. */
+	readonly summaryRequests: Array<Record<string, unknown>> = [];
+	/** The reply text for a chat turn; defaults to echoing the last user message. */
+	chatReply: (body: Record<string, unknown>) => string = (body) => `ack: ${lastUserText(body)}`;
+	/** The reply for a summarizer request (cut to 512 bytes by asLine in production). */
+	summaryReply = "MEM-LINE user exchange noted";
+
+	constructor() {
+		this.server = createServer((req, res) => void this.handle(req, res));
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+
+	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const body = JSON.parse((await readBody(req)).toString("utf8") || "{}") as {
+			system?: Array<{ text?: string }>;
+		};
+		const summarizer = body.system?.[0]?.text?.startsWith(SUMMARIZER_PROMPT_PREFIX) ?? false;
+		(summarizer ? this.summaryRequests : this.chatRequests).push(body as Record<string, unknown>);
+		const text = summarizer ? this.summaryReply : this.chatReply(body as Record<string, unknown>);
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.end(this.sse(text));
+	}
+
+	private sse(text: string): string {
+		const events: Array<{ name: string; data: Record<string, unknown> }> = [
+			{ name: "message_start", data: { type: "message_start", message: { id: `msg_${Date.now()}`, type: "message", role: "assistant", model: "glm-5.4", content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 1 } } } },
+			{ name: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } },
+			{ name: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "canned e2e reasoning" } } },
+			{ name: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+			{ name: "content_block_start", data: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } },
+			{ name: "content_block_delta", data: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text } } },
+			{ name: "content_block_stop", data: { type: "content_block_stop", index: 1 } },
+			{ name: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 50 } } },
+			{ name: "message_stop", data: { type: "message_stop" } },
+		];
+		return events.map((e) => `event: ${e.name}\ndata: ${JSON.stringify(e.data)}\n\n`).join("");
+	}
+}
+
+function lastUserText(body: Record<string, unknown>): string {
+	const messages = (body.messages ?? []) as Array<{ role: string; content: unknown }>;
+	const last = messages.filter((m) => m.role === "user").at(-1);
+	const content = last?.content;
+	if (typeof content === "string") return content;
+	const blocks = (Array.isArray(content) ? content : []) as Array<{ type?: string; text?: string }>;
+	return blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join("");
+}
+
+export interface SentText {
+	channelId: string;
+	content: string;
+}
+
+export interface SentVoice {
+	channelId: string;
+	/** The multipart payload_json: flags, and the attachments' duration/waveform metadata. */
+	payload: Record<string, unknown>;
+	filename: string;
+	bytes: Buffer;
+}
+
+/**
+ * Fake Discord: one port serving both REST (`/v10/...`) and the gateway WebSocket (the URL
+ * the REST `/gateway/bot` answer names). Speaks enough of the v10 gateway — HELLO, IDENTIFY,
+ * READY, heartbeats — for the real discord.js client to come online, and dispatches
+ * MESSAGE_CREATE payloads to it. The REST side records what the bot sends back.
+ */
+export class FakeDiscord {
+	readonly server: Server;
+	readonly port!: number;
+	readonly requests: Array<{ method: string; path: string }> = [];
+	readonly typingCalls: string[] = [];
+	readonly textMessages: SentText[] = [];
+	readonly voiceMessages: SentVoice[] = [];
+	readonly failedMessagePosts: string[] = [];
+	/** POST /channels/:id/messages answers 500 while true (the delivery-failure scenario). */
+	failSends = false;
+	/** How many gateway IDENTIFYs came in — 1 after the first boot, 2 after the restart. */
+	identifies = 0;
+	/** Every gateway payload the fake dispatched, for debugging. */
+	readonly dispatched: string[] = [];
+
+	private readonly wss = new WebSocketServer({ noServer: true });
+	private sockets: Array<{ ws: WebSocket; seq: number }> = [];
+	private messageCounter = 1_000_000;
+
+	constructor() {
+		this.server = createServer((req, res) => void this.handle(req, res));
+		this.server.on("upgrade", (req, socket, head) => {
+			this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req));
+		});
+		this.wss.on("connection", (ws) => {
+			const entry = { ws, seq: 0 };
+			this.sockets.push(entry);
+			const send = (t: string, d: unknown) => ws.send(JSON.stringify({ t, s: ++entry.seq, op: 0, d }));
+			// op 10 HELLO: the gateway's opening frame; discord.js answers with IDENTIFY (op 2).
+			ws.send(JSON.stringify({ t: null, s: null, op: 10, d: { heartbeat_interval: 4_000, _trace: ["e2e"] } }));
+			ws.on("message", (data) => {
+				const packet = JSON.parse(String(data)) as { op: number };
+				if (packet.op === 1) ws.send(JSON.stringify({ t: null, s: null, op: 11, d: null })); // heartbeat ACK
+				if (packet.op !== 2) return; // IDENTIFY
+				this.identifies++;
+				send("READY", {
+					v: 10,
+					user: BOT_USER,
+					guilds: [],
+					session_id: `e2e-${this.identifies}`,
+					resume_gateway_url: `ws://127.0.0.1:${this.port}`,
+					application: { id: BOT_ID, flags: 0 },
+				});
+				send("CHANNEL_CREATE", { id: DM_CHANNEL_ID, type: 1, recipients: [OWNER_USER], last_message_id: null, flags: 0 });
+			});
+			ws.on("close", () => (this.sockets = this.sockets.filter((s) => s.ws !== ws)));
+		});
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		for (const s of this.sockets) s.ws.terminate();
+		this.sockets = [];
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+
+	/** Deliver an inbound DM from `authorId` over the gateway, as Discord would. */
+	sendDm(authorId: string, content: string): string {
+		const id = String(++this.messageCounter);
+		this.dispatch("MESSAGE_CREATE", {
+			id,
+			type: 0,
+			channel_id: DM_CHANNEL_ID,
+			author: authorId === OWNER_ID ? OWNER_USER : { ...OWNER_USER, id: authorId, username: `user-${authorId}`, global_name: `user-${authorId}` },
+			content,
+			timestamp: new Date().toISOString(),
+			edited_timestamp: null,
+			tts: false,
+			mention_everyone: false,
+			mentions: [],
+			mention_roles: [],
+			attachments: [],
+			embeds: [],
+			pinned: false,
+			flags: 0,
+		});
+		return id;
+	}
+
+	private dispatch(t: string, d: unknown): void {
+		const entry = this.sockets.at(-1);
+		if (!entry) throw new Error(`fake gateway: no connection to dispatch ${t} on`);
+		this.dispatched.push(t);
+		entry.ws.send(JSON.stringify({ t, s: ++entry.seq, op: 0, d }));
+	}
+
+	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const path = new URL(req.url ?? "/", "http://localhost").pathname.replace(/^\/v\d+/, "");
+		this.requests.push({ method: req.method ?? "", path });
+		if (req.method === "GET" && path === "/gateway/bot") {
+			return json(res, 200, {
+				url: `ws://127.0.0.1:${this.port}`,
+				shards: 1,
+				session_start_limit: { total: 1000, remaining: 1000, reset_after: 1_800_000, max_concurrency: 1 },
+			});
+		}
+		if (req.method === "GET" && path === "/users/@me") return json(res, 200, BOT_USER);
+		if (req.method === "GET" && path === "/oauth2/applications/@me") return json(res, 200, { id: BOT_ID, name: "juno-e2e", bot_public: true, bot_require_code_grant: false });
+		if (req.method === "GET" && path === `/channels/${DM_CHANNEL_ID}`) return json(res, 200, { id: DM_CHANNEL_ID, type: 1, recipients: [OWNER_USER], last_message_id: null, flags: 0 });
+		if (req.method === "GET" && path.startsWith("/users/")) return json(res, 200, OWNER_USER);
+		if (req.method === "POST" && path === `/channels/${DM_CHANNEL_ID}/typing`) {
+			this.typingCalls.push(DM_CHANNEL_ID);
+			return json(res, 200, {});
+		}
+		if (req.method === "POST" && path === `/channels/${DM_CHANNEL_ID}/messages`) {
+			if (this.failSends) {
+				this.failedMessagePosts.push("post");
+				return json(res, 500, { message: "e2e forced failure", code: 0 });
+			}
+			const contentType = req.headers["content-type"] ?? "";
+			if (contentType.includes("multipart/form-data")) {
+				const form = await readForm(req);
+				const payload = JSON.parse((form.get("payload_json") as string | null) ?? "{}") as Record<string, unknown>;
+				const file = form.get("files[0]");
+				if (file instanceof File) {
+					// A voice bubble: one message, one attachment, no text content.
+					const bytes = Buffer.from(await file.arrayBuffer());
+					this.voiceMessages.push({ channelId: DM_CHANNEL_ID, payload, filename: file.name, bytes });
+					return json(res, 200, this.echoMessage("", Number(payload.flags ?? 0), [{ filename: file.name }]));
+				}
+			} else {
+				const body = JSON.parse((await readBody(req)).toString("utf8") || "{}") as { content?: string };
+				this.textMessages.push({ channelId: DM_CHANNEL_ID, content: body.content ?? "" });
+				return json(res, 200, this.echoMessage(body.content ?? "", 0, []));
+			}
+		}
+		json(res, 404, { message: `e2e fake discord has no route for ${req.method} ${path}` });
+	}
+
+	private echoMessage(content: string, flags: number, attachments: Array<{ filename: string }>): Record<string, unknown> {
+		return {
+			id: String(++this.messageCounter),
+			type: 0,
+			channel_id: DM_CHANNEL_ID,
+			author: BOT_USER,
+			content,
+			timestamp: new Date().toISOString(),
+			edited_timestamp: null,
+			tts: false,
+			mention_everyone: false,
+			mentions: [],
+			mention_roles: [],
+			attachments: attachments.map((a, i) => ({ id: String(i), filename: a.filename })),
+			embeds: [],
+			pinned: false,
+			flags,
+		};
+	}
+}
+
+/** Fake PocketTTS: POST /tts answered with a short WAV; the spoken text is recorded. */
+export class FakeTts {
+	readonly server: Server;
+	readonly port!: number;
+	readonly spoken: string[] = [];
+
+	constructor() {
+		this.server = createServer((req, res) => {
+			void (async () => {
+				if (req.method !== "POST" || !req.url?.startsWith("/tts")) {
+					return json(res, 404, { message: "e2e fake tts has no other route" });
+				}
+				const form = await readForm(req);
+				this.spoken.push((form.get("text") as string | null) ?? "");
+				res.writeHead(200, { "content-type": "audio/wav" });
+				res.end(wavBytes(0.4));
+			})().catch((err) => json(res, 500, { message: String(err) }));
+		});
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+}
+
+export interface BotOptions {
+	profile: string;
+	modelPort: number;
+	discordPort: number;
+	/** Fake PocketTTS URL; unset or "" runs voice-off. */
+	ttsUrl?: string;
+}
+
+export interface Bot {
+	readonly output: string;
+	waitUp(timeoutMs?: number): Promise<void>;
+	stop(timeoutMs?: number): Promise<number>;
+	exited: Promise<number>;
+}
+
+/** Spawn the real `src/index.ts` as the bot, over the fakes. */
+export function spawnBot(options: BotOptions): Bot {
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		CHANNEL: "discord",
+		OPTCHAT_PROFILE: options.profile,
+		MODEL: "zai/glm-5.4",
+		ZAI_ANTHROPIC_BASE_URL: `http://127.0.0.1:${options.modelPort}`,
+		ZAI_API_KEY: "e2e-dummy-key",
+		DISCORD_BOT_TOKEN: "e2e-fake-token",
+		DISCORD_ALLOWED_USER_IDS: OWNER_ID,
+		DISCORD_ALLOWED_CHANNEL_IDS: "", // DM mode: no privileged intent needed
+		DISCORD_API_BASE: `http://127.0.0.1:${options.discordPort}`,
+		POCKET_TTS_URL: options.ttsUrl ?? "",
+		TTS_VOICE: "",
+		TTS_VOICE_DIR: "",
+		SYSTEM_PROMPT: "",
+	};
+	const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
+		cwd: REPO_ROOT,
+		env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let output = "";
+	child.stdout!.on("data", (chunk: Buffer) => (output += chunk));
+	child.stderr!.on("data", (chunk: Buffer) => (output += chunk));
+	const exited = new Promise<number>((resolve) => child.once("exit", (code) => resolve(code ?? 1)));
+	const outputNow = () => output;
+	return {
+		get output() {
+			return output;
+		},
+		async waitUp(timeoutMs = 45_000) {
+			let early = false;
+			void exited.then(() => (early = true));
+			await until(() => {
+				if (early) throw new Error(`bot exited before coming up (code ${child.exitCode ?? "signal"}):\n${output}`);
+				return output.includes("agent up");
+			}, `the bot to come online`, timeoutMs, outputNow);
+		},
+		async stop(timeoutMs = 45_000): Promise<number> {
+			child.kill("SIGTERM");
+			const result = await Promise.race([exited.then((code) => ({ code })), new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), timeoutMs))]);
+			if (result === "timeout") {
+				child.kill("SIGKILL");
+				throw new Error(`bot did not exit within ${timeoutMs} ms of SIGTERM:\n${output}`);
+			}
+			return result.code;
+		},
+		exited,
+	};
+}
+
+/** Remove one e2e profile's directory. Only ever `data/profiles/e2e-…` — never `data` itself. */
+export function rmProfile(profile: string): void {
+	rmSync(join(REPO_ROOT, "data", "profiles", profile), { recursive: true, force: true });
+}

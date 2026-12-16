@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "node --no-warnings --import tsx --test \"src/**/*.test.ts\"",
+    "test:e2e": "node --no-warnings --import tsx --test \"e2e/*.test.ts\"",
     "start": "tsx watch src/index.ts",
     "typecheck": "tsc --noEmit"
   },

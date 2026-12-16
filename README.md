@@ -54,6 +54,7 @@ src/
     ├── discord.ts         # Discord transport on discord.js (+ discord.test.ts, 22 tests)
     ├── telegram.ts        # template — needs `bun add telegraf` + TELEGRAM_BOT_TOKEN
     └── slack.ts           # template — needs `bun add @slack/bolt` + tokens, Socket Mode
+e2e/                        # the e2e suite: the real entrypoint against fake Discord / Z.ai / PocketTTS
 persona/
 ├── SOUL.md                # character
 ├── IDENTITY.md            # the ID card
@@ -132,6 +133,7 @@ The Message Content intent is requested automatically as soon as `DISCORD_ALLOWE
 | `DISCORD_BOT_TOKEN` | yes | Bot token from the Developer Portal |
 | `DISCORD_ALLOWED_USER_IDS` | yes | The only users the agent answers |
 | `DISCORD_ALLOWED_CHANNEL_IDS` | no | The channels the agent answers every message in (DMs are always served); unset, it answers @mentions anywhere |
+| `DISCORD_API_BASE` | no | Base URL of Discord's REST API — the e2e suite's seam for a fake Discord (the gateway follows wherever `/gateway/bot` answers); never set in production |
 
 Replies longer than 2000 characters are split at paragraph, line or word boundaries, and a "typing" indicator shows while the agent works. The model is told it is answering on Discord and that replies render Markdown.
 
@@ -237,10 +239,11 @@ The rest is deliberately **code, not configuration** — tuned by running the bo
 - Persona: leads the prompt (`SOUL.md`, `IDENTITY.md`, `ROLE.md`, then OptChat's doc, then `SYSTEM_PROMPT`); an edit mid-process reaches the next request as a minimal system-entry patch; an unreadable file keeps its last shown text and is reported, without stopping the boot or the request.
 - Z.ai provider: 8 tests (`src/providers.test.ts`) pin the endpoint on the provider and on every model, the three plan models, the Bearer header and the absence of OpenAI and Anthropic. Against the real endpoint with a dummy key, Z.ai answers `401 token expired or incorrect`, which is its invalid-key reply rather than its no-credentials reply: the request reached `https://api.z.ai/api/anthropic` and the Bearer header was read.
 - Discord transport: 22 tests against a fake client, with no token needed. They cover who is answered (allowlist, DMs vs. @mentions, bots ignored), mention stripping, splitting of long replies, the typing indicator and shutdown. Against the real Discord API, with an invalid token, login fails with a clear message and a non-zero exit.
+- E2e, the live path without real Discord (`bun run test:e2e`, `e2e/`): the real `src/index.ts` runs as a child process against a fake Discord (gateway WebSocket + REST on one port, reached via `DISCORD_API_BASE` — the gateway connects wherever `/gateway/bot` answers), a fake Z.ai (Anthropic Messages SSE on `ZAI_ANTHROPIC_BASE_URL`) and a fake PocketTTS. Three scenarios: a full turn — allowlist refusal, the real prompt wiring, the reply delivered through journal and sweep, the summarizer's line gating the next turn's prompt, the delivery cursor, the profile lock refusing a second writer, graceful shutdown; voice-first delivery (real ffmpeg OGG, voice flags and waveform on the wire) with the gate falling back to text on a link; and an answer committed while delivery failed, redelivered from the journal by the next boot's sweep.
 - Voice path: a real PocketTTS service returns a valid RIFF WAV from `POST /tts` (2026-12-14); re-verified 2026-12-16 for the cloned-voice routes — `voice_url` with a localhost HTTP server, the `voice_wav` upload of a `.safetensors` file, and the 400 a bare non-built-in identifier gets. The boot log was exercised for a found and a missing identifier on the real voices directory.
 - Node and Bun: with Bun installing the packages, typecheck, the 114 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
 
-Not verified here (needs a real key or bot token): a **real completion from Z.ai** (only that requests reach the endpoint and are rejected for the dummy key), a real summarization by the compactor, how the shipped persona shapes the model's behavior (only that it is in the prompt), a **live Discord session** (a real message received and a real reply delivered), and the Telegram and Slack templates.
+Not verified here (needs a real key or bot token): a **real completion from Z.ai** (the e2e suite exercises the whole request path against a canned endpoint, not the real model's behavior), how the shipped persona shapes the model's behavior (only that it is in the prompt), a **live Discord session** (the e2e suite covers a full message-in → reply-out turn against a fake gateway + REST, not Discord's rate limits, reconnects or message edge cases), and the Telegram and Slack templates.
 
 ## Known gaps
 

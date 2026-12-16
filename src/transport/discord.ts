@@ -27,6 +27,12 @@ export interface DiscordOptions {
 	 * enabled in the Developer Portal.
 	 */
 	allowedChannelIds?: readonly string[];
+	/**
+	 * Base URL of Discord's REST API (default https://discord.com/api). The gateway connects
+	 * wherever `/gateway/bot` answers, so this one setting relocates both. `DISCORD_API_BASE`,
+	 * for the e2e suite's fake Discord; production leaves it unset.
+	 */
+	apiBase?: string;
 	/** Injected by tests; defaults to a real discord.js client. */
 	client?: Client;
 	/** How often to refresh the "typing" indicator; 0 turns it off. Default 9s (Discord shows one call for 10s). */
@@ -173,7 +179,7 @@ export class DiscordTransport implements Transport {
 		// describe() explains.
 		const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages];
 		if (channelIds.size > 0) intents.push(GatewayIntentBits.MessageContent);
-		this.client = options.client ?? new Client({ intents });
+		this.client = options.client ?? new Client({ intents, ...(options.apiBase ? { rest: { api: options.apiBase } } : {}) });
 		this.typingIntervalMs = options.typingIntervalMs ?? TYPING_MS - 1_000;
 	}
 
@@ -182,6 +188,7 @@ export class DiscordTransport implements Transport {
 			token: process.env.DISCORD_BOT_TOKEN,
 			allowedUserIds: idList(process.env.DISCORD_ALLOWED_USER_IDS),
 			allowedChannelIds: idList(process.env.DISCORD_ALLOWED_CHANNEL_IDS),
+			apiBase: process.env.DISCORD_API_BASE?.trim() || undefined,
 		});
 	}
 
