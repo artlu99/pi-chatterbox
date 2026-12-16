@@ -1,0 +1,44 @@
+# Template unit for running several pi-chatterbox checkouts on one machine,
+# one systemd service per checkout. The instance name (%i) is the checkout's
+# directory name under /data/home: a checkout at /data/home/mybot runs as
+#
+#   sudo cp deploy/pi-chatterbox@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now pi-chatterbox@mybot
+#
+# Each checkout keeps its own data/, .env, persona/ and profile lock; give
+# each a distinct DISCORD_ALLOWED_CHANNEL_IDS (or its own bot token) and its
+# own OPTCHAT_PROFILE. The default checkout keeps its hand-rolled
+# pi-chatterbox.service — this template is for additional instances.
+# For hard PII separation between instances, give each a different User=:
+# same-user instances can read each other's data by design.
+
+[Unit]
+Description=pi-chatterbox Discord agent, instance %i (pi-durable + optchat)
+After=network-online.target pocket-tts.service
+Wants=network-online.target pocket-tts.service
+
+[Service]
+User=YOUR_USER
+WorkingDirectory=/data/home/%i
+Environment=HOME=/data/home
+# persona/ROLE.md restarts this unit by name, so an instance restarts only
+# itself. The default checkout's unit sets no such variable and the persona
+# falls back to "pi-chatterbox".
+Environment=PI_CHATTERBOX_UNIT=%n
+# Secret placeholders (e.g. ZAI_API_KEY as an ibsec_... value) and the proxy
+# CA bundle, written by instabox under /run when a Secret is selected; the
+# outbound proxy swaps the placeholder for the real value in transit, so the
+# real key never lives on this box. The file uses `export KEY=...`, which
+# EnvironmentFile= cannot parse, so it is sourced by a shell instead.
+# Note: this file is machine-global — every instance sources the same
+# credentials and shares the Z.ai plan's requests-per-minute limit.
+ExecStart=/bin/sh -c '. /run/instabox/secrets/env; exec /data/home/%i/node_modules/.bin/tsx src/index.ts'
+TimeoutStopSec=300
+# A self-restart (persona policy: detached + delayed, after the reply) waits
+# out any in-flight run and delivery instead of SIGKILLing it.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
