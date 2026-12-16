@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { resolveCompactorSpec, resolveModelSpec } from "./model.js";
 import { Agent } from "./agent.js";
-import { PocketTts } from "./tts.js";
+import { PocketTts, describeVoice } from "./tts.js";
 import { deliverReply } from "./deliver.js";
 import { Persona } from "./persona.js";
 import type { InboundMessage, Transport } from "./transport/types.js";
@@ -63,12 +63,7 @@ async function main(): Promise<void> {
 	const tts = PocketTts.fromEnv();
 	const voiceOn = tts !== undefined && transport.sendVoice !== undefined;
 	if (tts && transport.sendVoice) {
-		const voiceDesc = tts.voiceFile
-			? `, voice "${path.basename(tts.voiceFile).replace(/\.safetensors$/i, "")}" (cloned: ${tts.voiceFile})`
-			: tts.voice
-				? `, voice "${tts.voice}"`
-				: ", default voice";
-		console.log(`voice replies: on → ${tts.url}${voiceDesc}`);
+		console.log(`voice replies: on → ${tts.url}${describeVoice(tts)}`);
 	} else if (tts) {
 		console.log(`voice replies: POCKET_TTS_URL is set, but channel "${transport.name}" cannot deliver audio; voice off`);
 	}

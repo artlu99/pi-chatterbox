@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PocketTts, speakable, voiceGate } from "./tts.js";
+import { PocketTts, describeVoice, speakable, voiceGate } from "./tts.js";
 
 test("speakable: fenced code blocks are announced, not read", () => {
 	assert.equal(speakable("Look:\n```js\nconsole.log('secret');\n```"), "Look:\n, code omitted,");
@@ -47,11 +47,21 @@ test("fromEnv: voice replies are off without POCKET_TTS_URL", () => {
 });
 
 test("fromEnv: URL turns voice on, with an optional voice and the constant budget", () => {
-	const tts = PocketTts.fromEnv({ POCKET_TTS_URL: " http://localhost:8000/ ", TTS_VOICE: "marius" });
-	assert.ok(tts);
-	assert.equal(tts.url, "http://localhost:8000");
-	assert.equal(tts.voice, "marius");
-	assert.equal(tts.maxChars, 1350);
+	const logs: string[] = [];
+	const saved = console.log;
+	console.log = (message: string) => logs.push(String(message));
+	try {
+		const tts = PocketTts.fromEnv({ POCKET_TTS_URL: " http://localhost:8000/ ", TTS_VOICE: "marius" });
+		assert.ok(tts);
+		assert.equal(tts.url, "http://localhost:8000");
+		assert.equal(tts.voice, "marius");
+		assert.equal(tts.maxChars, 1350);
+		// The bare-name hint fired exactly once, and the value still went through.
+		assert.equal(logs.length, 1);
+		assert.match(logs[0]!, /TTS_VOICE_DIR/);
+	} finally {
+		console.log = saved;
+	}
 });
 
 test("fromEnv: a local voice file is warned about and dropped — the service's default voice is used", () => {
@@ -67,12 +77,21 @@ test("fromEnv: a local voice file is warned about and dropped — the service's 
 	} finally {
 		console.warn = saved;
 	}
-	// Built-in names and http(s)/hf:// URLs pass through untouched.
-	assert.equal(PocketTts.fromEnv({ POCKET_TTS_URL: "http://localhost:8000", TTS_VOICE: "alba" })?.voice, "alba");
-	assert.equal(
-		PocketTts.fromEnv({ POCKET_TTS_URL: "http://localhost:8000", TTS_VOICE: "hf://kyutai/tts-voices/alba-mackenna/casual.wav" })?.voice,
-		"hf://kyutai/tts-voices/alba-mackenna/casual.wav",
-	);
+	// Built-in names and http(s)/hf:// URLs pass through untouched; only the bare name hints.
+	const logs: string[] = [];
+	const savedLog = console.log;
+	console.log = (message: string) => logs.push(String(message));
+	try {
+		assert.equal(PocketTts.fromEnv({ POCKET_TTS_URL: "http://localhost:8000", TTS_VOICE: "alba" })?.voice, "alba");
+		assert.equal(
+			PocketTts.fromEnv({ POCKET_TTS_URL: "http://localhost:8000", TTS_VOICE: "hf://kyutai/tts-voices/alba-mackenna/casual.wav" })?.voice,
+			"hf://kyutai/tts-voices/alba-mackenna/casual.wav",
+		);
+		assert.equal(logs.length, 1); // the hint is for the bare name; the URL needs no hint
+		assert.match(logs[0]!, /"alba" has no TTS_VOICE_DIR/);
+	} finally {
+		console.log = savedLog;
+	}
 });
 
 test("speak: posts multipart text to /tts and returns the WAV bytes", async () => {
@@ -228,6 +247,9 @@ test("fromEnv: a TTS_VOICE_DIR identifier resolves to the cloned-voice file, wit
 	assert.equal(tts.voice, undefined);
 	assert.equal(tts.voiceFile, join(dir, "sample.safetensors"));
 	assert.equal(PocketTts.fromEnv({ POCKET_TTS_URL: "http://localhost:8000", TTS_VOICE: "sample.safetensors", TTS_VOICE_DIR: dir })?.voiceFile, join(dir, "sample.safetensors"));
+	// The suffix strip is case-insensitive.
+	writeFileSync(join(dir, "AH.safetensors"), "shouting-voice");
+	assert.equal(PocketTts.fromEnv({ POCKET_TTS_URL: "http://localhost:8000", TTS_VOICE: "AH.SAFETENSORS", TTS_VOICE_DIR: dir })?.voiceFile, join(dir, "AH.safetensors"));
 });
 
 test("fromEnv: a missing cloned voice warns with the available identifiers, and still resolves the path so a later file self-heals", () => {
@@ -263,24 +285,28 @@ test("fromEnv: a missing TTS_VOICE_DIR warns that the directory is gone", () => 
 	}
 });
 
-test("fromEnv: with TTS_VOICE_DIR set, built-in names and URLs are NOT hijacked as identifiers", () => {
+test("fromEnv: a bare name with TTS_VOICE_DIR set is an identifier even when it collides with a built-in name; URLs are never hijacked", () => {
 	const dir = mkdtempSync(join(tmpdir(), "tts-voices-"));
-	const logs: string[] = [];
-	const savedLog = console.log;
-	console.log = (message: string) => logs.push(String(message));
+	const warnings: string[] = [];
+	const saved = console.warn;
+	console.warn = (message: string) => warnings.push(String(message));
 	try {
-		// An identifier that does not exist must not silently become a built-in name.
+		// "alba" is a real pocket-tts built-in — but with the dir set, a bare name is a
+		// cloned-voice identifier, and a missing one never silently becomes a built-in.
 		const missing = PocketTts.fromEnv({ POCKET_TTS_URL: "http://x", TTS_VOICE: "alba", TTS_VOICE_DIR: dir });
 		assert.ok(missing);
 		assert.ok(missing.voiceFile?.endsWith("alba.safetensors"));
 		assert.equal(missing.voice, undefined);
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0]!, /"alba" has no file/);
+		assert.match(warnings[0]!, /leave TTS_VOICE_DIR unset/);
 		// URLs pass through untouched.
 		const hf = "hf://kyutai/tts-voices/alba-mackenna/casual.wav";
 		const url = PocketTts.fromEnv({ POCKET_TTS_URL: "http://x", TTS_VOICE: hf, TTS_VOICE_DIR: dir });
 		assert.equal(url?.voice, hf);
 		assert.equal(url?.voiceFile, undefined);
 	} finally {
-		console.log = savedLog;
+		console.warn = saved;
 	}
 });
 
@@ -321,24 +347,31 @@ test("speak: a cloned-voice file is uploaded as voice_wav under its own name, wi
 	const dir = mkdtempSync(join(tmpdir(), "tts-voices-"));
 	const file = join(dir, "sample.safetensors");
 	writeFileSync(file, "voice-bytes");
-	const fields: Record<string, string> = {};
+	const fieldsByCall: Array<Record<string, string>> = [];
 	const files: Record<string, File> = {};
 	const saved = globalThis.fetch;
 	globalThis.fetch = (async (_url: any, init: any) => {
+		const fields: Record<string, string> = {};
 		for (const [key, value] of (init.body as FormData).entries()) {
 			if (typeof value === "string") fields[key] = value;
 			else files[key] = value as File;
 		}
+		fieldsByCall.push(fields);
 		return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
 	}) as typeof fetch;
 	try {
-		const audio = await new PocketTts({ url: "http://localhost:8000", voiceFile: file }).speak("hello");
+		const tts = new PocketTts({ url: "http://localhost:8000", voiceFile: file });
+		const audio = await tts.speak("hello");
 		assert.ok(audio);
 		assert.deepEqual([...audio.data], [1, 2, 3]);
-		assert.equal(fields.text, "hello");
-		assert.ok(!("voice_url" in fields), "no voice_url next to an uploaded voice");
+		assert.equal(fieldsByCall[0]!.text, "hello");
+		assert.ok(!("voice_url" in fieldsByCall[0]!), "no voice_url next to an uploaded voice");
 		assert.equal(files.voice_wav?.name, "sample.safetensors");
 		assert.equal(await files.voice_wav?.text(), "voice-bytes");
+		// The file is read fresh per reply: replacing it takes effect without a restart.
+		writeFileSync(file, "re-cloned-bytes");
+		await tts.speak("hello again");
+		assert.equal(await files.voice_wav?.text(), "re-cloned-bytes");
 	} finally {
 		globalThis.fetch = saved;
 	}
@@ -361,4 +394,65 @@ test("speak: an unreadable voice file returns null and the service is never call
 		globalThis.fetch = saved;
 		console.error = savedError;
 	}
+});
+
+test("speak: a voice file wins over a voice_url when both are set — pocket-tts rejects the combination", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "tts-voices-"));
+	const file = join(dir, "sample.safetensors");
+	writeFileSync(file, "voice-bytes");
+	const fields: Record<string, string> = {};
+	const files: Record<string, File> = {};
+	const saved = globalThis.fetch;
+	globalThis.fetch = (async (_url: any, init: any) => {
+		for (const [key, value] of (init.body as FormData).entries()) {
+			if (typeof value === "string") fields[key] = value;
+			else files[key] = value as File;
+		}
+		return new Response(new Uint8Array([1]), { status: 200 });
+	}) as typeof fetch;
+	try {
+		await new PocketTts({ url: "http://localhost:8000", voice: "alba", voiceFile: file }).speak("hello");
+		assert.equal(files.voice_wav?.name, "sample.safetensors");
+		assert.ok(!("voice_url" in fields), "voice_url must not ride along with voice_wav");
+	} finally {
+		globalThis.fetch = saved;
+	}
+});
+
+test("fromEnv: a bare .safetensors filename without TTS_VOICE_DIR is a local file — warned and dropped", () => {
+	const warnings: string[] = [];
+	const saved = console.warn;
+	console.warn = (message: string) => warnings.push(String(message));
+	try {
+		const tts = PocketTts.fromEnv({ POCKET_TTS_URL: "http://x", TTS_VOICE: "me.safetensors" });
+		assert.ok(tts);
+		assert.equal(tts.voice, undefined);
+		assert.equal(tts.voiceFile, undefined);
+		assert.match(warnings[0]!, /looks like a local file/);
+	} finally {
+		console.warn = saved;
+	}
+});
+
+test("fromEnv: a suffix-only TTS_VOICE is a local file, never an empty identifier", () => {
+	const dir = mkdtempSync(join(tmpdir(), "tts-voices-"));
+	const warnings: string[] = [];
+	const saved = console.warn;
+	console.warn = (message: string) => warnings.push(String(message));
+	try {
+		const tts = PocketTts.fromEnv({ POCKET_TTS_URL: "http://x", TTS_VOICE: ".safetensors", TTS_VOICE_DIR: dir });
+		assert.ok(tts);
+		assert.equal(tts.voice, undefined);
+		assert.equal(tts.voiceFile, undefined);
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0]!, /looks like a local file/);
+	} finally {
+		console.warn = saved;
+	}
+});
+
+test("describeVoice: the boot line names the cloned file, the voice_url voice, or the service default", () => {
+	assert.equal(describeVoice({ voiceFile: "/v/sample.safetensors" }), `, voice "sample" (cloned: /v/sample.safetensors)`);
+	assert.equal(describeVoice({ voice: "alba" }), `, voice "alba"`);
+	assert.equal(describeVoice({}), ", default voice");
 });

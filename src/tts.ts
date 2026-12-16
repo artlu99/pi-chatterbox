@@ -46,13 +46,20 @@ function localVoiceFile(voice: string): boolean {
 function describeVoiceDir(dir: string): string {
 	try {
 		const ids = readdirSync(dir)
-			.filter((f) => f.endsWith(".safetensors"))
+			.filter((f) => /\.safetensors$/i.test(f))
 			.map((f) => f.replace(/\.safetensors$/i, ""))
 			.sort();
 		return ids.length > 0 ? `available: ${ids.join(", ")}` : "directory exists but holds no .safetensors files";
 	} catch {
 		return "directory missing or unreadable";
 	}
+}
+
+/** The voice part of the "voice replies: on" boot line: what would actually speak. */
+export function describeVoice(tts: { voice?: string; voiceFile?: string }): string {
+	if (tts.voiceFile) return `, voice "${path.basename(tts.voiceFile).replace(/\.safetensors$/i, "")}" (cloned: ${tts.voiceFile})`;
+	if (tts.voice) return `, voice "${tts.voice}"`;
+	return ", default voice";
 }
 
 /**
@@ -91,15 +98,16 @@ export class PocketTts {
 		const voiceDir = env.TTS_VOICE_DIR?.trim() || undefined;
 		let voice = env.TTS_VOICE?.trim() || undefined;
 		let voiceFile: string | undefined;
-		if (voice && voiceDir && !isVoiceUrl(voice) && !/[\\/]/.test(voice) && !AUDIO_EXT.test(voice)) {
+		const id = voice ? voice.replace(/\.safetensors$/i, "") : undefined;
+		if (voice && voiceDir && id && !isVoiceUrl(voice) && !/[\\/]/.test(voice) && !AUDIO_EXT.test(voice)) {
 			// Cloned voice by identifier: <dir>/<identifier>.safetensors.
-			const id = voice.replace(/\.safetensors$/i, "");
 			voiceFile = path.join(voiceDir, `${id}.safetensors`);
 			voice = undefined;
 			if (!existsSync(voiceFile)) {
 				console.warn(
 					`[tts] TTS_VOICE "${id}" has no file at ${voiceFile} (${describeVoiceDir(voiceDir)}). ` +
-						"Voice replies fall back to text until it exists; no restart needed.",
+						"Voice replies fall back to text until it exists; no restart needed. " +
+						"To use a built-in voice name instead, leave TTS_VOICE_DIR unset.",
 				);
 			}
 		} else if (voice && localVoiceFile(voice)) {
@@ -110,7 +118,7 @@ export class PocketTts {
 					"`pocket-tts serve --default-voice voice.safetensors`. Using the service's default voice.",
 			);
 			voice = undefined;
-		} else if (voice && !voiceDir) {
+		} else if (voice && !voiceDir && !isVoiceUrl(voice)) {
 			console.log(`[tts] TTS_VOICE "${voice}" has no TTS_VOICE_DIR, so it goes to pocket-tts as a built-in voice name (cloned voices need TTS_VOICE_DIR).`);
 		}
 		// The voice budget is the VOICE_BUDGET_CHARS constant — tuning is code, not configuration.

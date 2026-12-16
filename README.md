@@ -142,7 +142,7 @@ Point `POCKET_TTS_URL` at a running [PocketTTS](https://github.com/kyutai-labs/p
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `POCKET_TTS_URL` | unset (voice off) | Base URL of `pocket-tts serve`, e.g. `http://localhost:8000`. Set it to turn voice on. |
-| `TTS_VOICE` | the service's default | A built-in voice name (`alba`, `marius`, …), an http(s)/hf:// URL to an audio sample, or — with `TTS_VOICE_DIR` — a cloned voice's identifier |
+| `TTS_VOICE` | the service's default | An http(s)/hf:// URL to an audio sample; a built-in voice name (`alba`, `marius`, …) while `TTS_VOICE_DIR` is unset; with `TTS_VOICE_DIR` set, a cloned voice's identifier — any bare name is then a file stem |
 | `TTS_VOICE_DIR` | unset | Directory of cloned-voice `.safetensors` files; `TTS_VOICE` then takes a file stem (`<stem>` for `<stem>.safetensors`) |
 
 The voice budget (replies over it arrive as text) is a code constant, not a variable.
@@ -156,10 +156,10 @@ The server install — systemd unit, caches, boot behavior, verification — has
 PocketTTS clones a voice from an audio sample. Export the sample once — it becomes a voice embedding that loads very fast — and then either serve it as the service's default (every reply in that voice, no pi-chatterbox configuration) or put it in `TTS_VOICE_DIR` and select it by identifier:
 
 ```bash
-pocket-tts export-voice sample.wav voice.safetensors   # the first 30 seconds are used
+uvx --index https://download.pytorch.org/whl/cpu pocket-tts export-voice sample.wav voice.safetensors   # the first 30 seconds are used
 
 # Service-wide default (keep TTS_VOICE unset):
-pocket-tts serve --default-voice voice.safetensors
+uvx --index https://download.pytorch.org/whl/cpu pocket-tts serve --default-voice voice.safetensors
 
 # Or selectable per identifier from .env:
 mv voice.safetensors /data/home/pocket-tts/voices/mine.safetensors
@@ -236,7 +236,8 @@ The rest is deliberately **code, not configuration** — tuned by running the bo
 - Persona: leads the prompt (`SOUL.md`, `IDENTITY.md`, `ROLE.md`, then OptChat's doc, then `SYSTEM_PROMPT`); an edit mid-process reaches the next request as a minimal system-entry patch; an unreadable file keeps its last shown text and is reported, without stopping the boot or the request.
 - Z.ai provider: 8 tests (`src/providers.test.ts`) pin the endpoint on the provider and on every model, the three plan models, the Bearer header and the absence of OpenAI and Anthropic. Against the real endpoint with a dummy key, Z.ai answers `401 token expired or incorrect`, which is its invalid-key reply rather than its no-credentials reply: the request reached `https://api.z.ai/api/anthropic` and the Bearer header was read.
 - Discord transport: 22 tests against a fake client, with no token needed. They cover who is answered (allowlist, DMs vs. @mentions, bots ignored), mention stripping, splitting of long replies, the typing indicator and shutdown. Against the real Discord API, with an invalid token, login fails with a clear message and a non-zero exit.
-- Node and Bun: with Bun installing the packages, typecheck, the 101 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
+- Voice path: a real PocketTTS service returns a valid RIFF WAV from `POST /tts` (2026-12-14); re-verified 2026-12-16 for the cloned-voice routes — `voice_url` with a localhost HTTP server, the `voice_wav` upload of a `.safetensors` file, and the 400 a bare non-built-in identifier gets. The boot log was exercised for a found and a missing identifier on the real voices directory.
+- Node and Bun: with Bun installing the packages, typecheck, the 105 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
 
 Not verified here (needs a real key or bot token): a **real completion from Z.ai** (only that requests reach the endpoint and are rejected for the dummy key), a real summarization by the compactor, how the shipped persona shapes the model's behavior (only that it is in the prompt), a **live Discord session** (a real message received and a real reply delivered), and the Telegram and Slack templates.
 

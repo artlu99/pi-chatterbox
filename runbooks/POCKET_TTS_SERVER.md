@@ -117,8 +117,8 @@ Telegram, Slack). The CLI channel has no `sendVoice`: index.ts logs
 and never calls the service. Restart the agent to pick up `.env`.
 
 Voice tuning lives in the README (Voice replies section): `TTS_VOICE` for built-in names or
-hf:// URLs, `VOICE_MAX_CHARS` to skip long replies, and the **cloned voice** recipe
-(`pocket-tts export-voice sample.wav voice.safetensors` + `--default-voice`).
+hf:// URLs, and the **cloned voice** recipe (`pocket-tts export-voice` + `--default-voice`).
+The voice budget is not a variable — it is the `VOICE_BUDGET_CHARS` constant in `src/tts.ts`.
 
 ## Cloned voices: per-identifier selection (`TTS_VOICE_DIR`)
 
@@ -133,7 +133,7 @@ field), so adding or replacing a voice needs no restart of either service — on
 itself when `.env` changes:
 
 ```bash
-pocket-tts export-voice sample.wav /data/home/pocket-tts/voices/newname.safetensors
+uvx --index https://download.pytorch.org/whl/cpu pocket-tts export-voice sample.wav /data/home/pocket-tts/voices/newname.safetensors
 # then in .env: TTS_VOICE=newname, and restart the bot to re-read .env
 ```
 
