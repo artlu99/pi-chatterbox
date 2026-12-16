@@ -1,0 +1,146 @@
+import { readFile, rename, writeFile } from "node:fs/promises";
+import type { Transport } from "./transport/types.js";
+import { deliverReply } from "./deliver.js";
+import type { PocketTts } from "./tts.js";
+
+/** How often the sweep looks for answers that settled with nobody waiting: resumed runs, admissions after a restart. */
+const SWEEP_MS = 10_000;
+
+/** One input submission of the root conversation, as the delivery sweep sees it. */
+export interface DeliveryInput {
+	readonly id: number;
+	/** The inbound idempotency key `transport:chatId:messageId` — names the chat the reply is owed to. */
+	readonly requestId?: string;
+	readonly status: "queued" | "placed" | "done" | "unanswered";
+	/** EntryId of the committed answer, when status is "done". */
+	readonly answerId?: number;
+	/** Why a run ended without an answer, when status is "unanswered". */
+	readonly reason?: string;
+	readonly detail?: unknown;
+}
+
+/** The chat a reply is owed to, out of the idempotency key; undefined when it names another transport. */
+export function chatIdOf(requestId: string | undefined, transportName: string): string | undefined {
+	if (!requestId) return undefined;
+	const [transport, chatId] = requestId.split(":");
+	return transport === transportName && chatId ? chatId : undefined;
+}
+
+export interface ForwarderOptions {
+	/** Every input submission with id > since, ascending — the journal, as the sweep's source of truth. */
+	inputsSince: (since: number) => Promise<DeliveryInput[]>;
+	/** Journal text of one answer entry, rendered fresh per delivery attempt. */
+	entryText: (entryId: number) => Promise<string>;
+	transport: Transport;
+	tts?: PocketTts;
+	/** Holds the one durable number: the id of the last delivered submission. */
+	cursorFile: string;
+}
+
+/**
+ * Durable reply delivery.
+ *
+ * Delivery used to live in the message handler, after `ask()` returned — process state,
+ * not durable state, so a death between the journal's answer commit and the send lost
+ * the reply forever (2026-12-16: a watch-mode self-restart killed two answered messages
+ * mid-delivery; their text was committed, never sent). The journal, not the handler, is
+ * now the source of truth: a sweep walks settled input submissions past a durable cursor
+ * and delivers each in order — voice-first via deliverReply, audio synthesized at
+ * delivery time (deterministic voice gate, regenerated per attempt; audio never enters
+ * the journal). Crash before the send: the next boot's sweep delivers. Crash between
+ * send and cursor write: one duplicate — the honest price of at-least-once. The handler
+ * triggers the sweep right after its `ask()` (the normal path, immediate); answers that
+ * settle with nobody waiting are caught by the interval.
+ */
+export class Forwarder {
+	private cursor = 0;
+	private sweeping = false;
+	private inFlight: Promise<void> = Promise.resolve();
+	private timer: ReturnType<typeof setInterval> | undefined;
+
+	private constructor(private readonly opts: ForwarderOptions) {}
+
+	/**
+	 * Load the cursor; without one, mark everything already settled delivered — the
+	 * cutover baseline, so deploying the forwarder never replays old replies at anyone.
+	 */
+	static async open(opts: ForwarderOptions): Promise<Forwarder> {
+		const forwarder = new Forwarder(opts);
+		let raw: string | undefined;
+		try {
+			raw = await readFile(opts.cursorFile, "utf8");
+		} catch {
+			// First boot of the forwarder: everything before this moment counts as delivered.
+		}
+		if (raw === undefined) {
+			const settled = (await opts.inputsSince(0)).filter((i) => i.status === "done" || i.status === "unanswered");
+			forwarder.cursor = settled.at(-1)?.id ?? 0;
+			console.log(`delivery: cutover — ${settled.length} prior repl${settled.length === 1 ? "y" : "ies"} marked delivered (cursor ${forwarder.cursor})`);
+			await forwarder.save();
+		} else {
+			try {
+				forwarder.cursor = Number(JSON.parse(raw).lastDelivered) || 0;
+			} catch {
+				throw new Error(`delivery cursor is unreadable: ${opts.cursorFile} — fix or remove it (removing re-delivers every settled reply)`);
+			}
+		}
+		return forwarder;
+	}
+
+	/** Deliver everything the journal owes past the cursor, in order. Concurrent calls share one sweep. */
+	sweep(): Promise<void> {
+		if (this.sweeping) return this.inFlight;
+		this.sweeping = true;
+		this.inFlight = this.run().finally(() => {
+			this.sweeping = false;
+		});
+		return this.inFlight;
+	}
+
+	private async run(): Promise<void> {
+		try {
+			for (const input of await this.opts.inputsSince(this.cursor)) {
+				// Runs are sequential: a queued or placed input's answer — and every later
+				// submission's — is still owed, so the sweep stops here and tries again later.
+				if (input.status === "queued" || input.status === "placed") return;
+				const chatId = chatIdOf(input.requestId, this.opts.transport.name);
+				if (!chatId) {
+					console.warn(`[delivery] submission ${input.id} names no chat on "${this.opts.transport.name}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`);
+				} else if (input.status === "done") {
+					const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
+					await deliverReply(this.opts.transport, this.opts.tts, chatId, text);
+				} else {
+					const detail = input.detail === undefined ? "" : ` (${JSON.stringify(input.detail)})`;
+					await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason}${detail}`);
+				}
+				this.cursor = input.id;
+				await this.save();
+			}
+		} catch (error) {
+			// Delivery failed (transport down, TTS gone): stop here — the cursor still names the
+			// last delivered reply, and the next sweep retries the undelivered tail.
+			console.error("[delivery] sweep stopped early, retrying on the next sweep:", error instanceof Error ? error.message : error);
+		}
+	}
+
+	/** One immediate catch-up sweep, then one every SWEEP_MS. */
+	start(): void {
+		this.timer = setInterval(() => void this.sweep(), SWEEP_MS);
+		this.timer.unref?.();
+		void this.sweep();
+	}
+
+	/** Stop scheduling; resolves when an in-flight sweep ends. */
+	stop(): Promise<void> {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
+		return this.inFlight;
+	}
+
+	private async save(): Promise<void> {
+		// Write-then-rename: a crash mid-write leaves the old cursor, never a corrupt one.
+		const tmp = `${this.opts.cursorFile}.tmp`;
+		await writeFile(tmp, `${JSON.stringify({ lastDelivered: this.cursor })}\n`);
+		await rename(tmp, this.opts.cursorFile);
+	}
+}

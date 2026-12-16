@@ -3,12 +3,13 @@ import path from "node:path";
 import { resolveCompactorSpec, resolveModelSpec } from "./model.js";
 import { Agent } from "./agent.js";
 import { PocketTts, describeVoice } from "./tts.js";
-import { deliverReply } from "./deliver.js";
+import { Forwarder } from "./forward.js";
 import { Persona } from "./persona.js";
 import type { InboundMessage, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
 import { TelegramTransport } from "./transport/telegram.js";
 import { SlackTransport } from "./transport/slack.js";
+import { acquireProfileLock } from "./single-writer.js";
 
 // Node's own .env loader: real env wins, inline ` # comments` are comments, a missing file is fine.
 if (existsSync(".env")) process.loadEnvFile();
@@ -68,6 +69,11 @@ async function main(): Promise<void> {
 		console.log(`voice replies: POCKET_TTS_URL is set, but channel "${transport.name}" cannot deliver audio; voice off`);
 	}
 
+	// One writer per profile database (src/single-writer.ts): a second process commits the same
+	// durable request ids and latches every later message. Held for the process's whole life;
+	// a SIGKILL leaves the socket file, and the next boot proves it dead and takes over.
+	const lock = await acquireProfileLock(path.join(process.cwd(), "data", "profiles", PROFILE, "agent.lock"));
+
 	const agent = await Agent.open({
 		profile: PROFILE,
 		dataDir: path.join(process.cwd(), "data"),
@@ -81,6 +87,18 @@ async function main(): Promise<void> {
 		summaryRetryMs: SUMMARY_RETRY_MS,
 		readyTimeoutMs: READY_TIMEOUT_MS,
 		search: SEARCH,
+	});
+
+	// Durable delivery (src/forward.ts): the journal, not the handler, is the source of truth
+	// for what a chat is owed. The sweep walks settled inputs past a cursor file and delivers
+	// each voice-first; a crash anywhere between the answer's commit and its send only delays
+	// delivery to the next boot or the next sweep tick.
+	const forwarder = await Forwarder.open({
+		inputsSince: (since) => agent.inputsSince(since),
+		entryText: (entryId) => agent.entryText(entryId),
+		transport,
+		tts,
+		cursorFile: path.join(process.cwd(), "data", "profiles", PROFILE, "delivery-cursor.json"),
 	});
 
 	// A handler already running when shutdown begins finishes first, so an answer in flight is
@@ -111,10 +129,10 @@ async function main(): Promise<void> {
 		console.log(`[${transport.name}/${msg.chatId}] ${who}${msg.text}`);
 		const started = Date.now();
 		try {
-			const answer = await agent.ask(msg.text, requestId);
+			await agent.ask(msg.text, requestId);
 			console.log(`[${transport.name}/${msg.chatId}] replied in ${((Date.now() - started) / 1000).toFixed(1)} s`);
-			// Voice-first where possible; the journal already committed the answer's text.
-			await deliverReply(transport, tts, msg.chatId, answer);
+			// The sweep delivers this answer (and anything else the journal owes), voice-first.
+			await forwarder.sweep();
 		} catch (err) {
 			console.error("[agent] failed:", err);
 			await transport.send(msg.chatId, `error: ${err instanceof Error ? err.message : String(err)}`);
@@ -125,9 +143,11 @@ async function main(): Promise<void> {
 	const shutdown = async (reason: string): Promise<void> => {
 		closing = true;
 		console.log(`\n${reason}: stopping transport, waiting for in-flight work…`);
+		await forwarder.stop(); // an in-flight sweep finishes first, while the transport can still send
 		await transport.stop();
 		await Promise.allSettled(inFlight);
 		await agent.close();
+		lock.release();
 		process.exit(0);
 	};
 	// A second signal doesn't wait. Anything it interrupts is durable: the run resumes on the next start.
@@ -139,6 +159,7 @@ async function main(): Promise<void> {
 	process.on("SIGTERM", () => void (closing ? exitNow("SIGTERM") : shutdown("SIGTERM")));
 
 	await transport.start(handleMessage, () => void (closing ? undefined : shutdown("EOF")));
+	forwarder.start(); // catch-up sweep now, then one every 10 s for answers that settle with nobody waiting
 
 	console.log(`agent up — profile "${PROFILE}" on channel "${CHANNEL}"; data/profiles/${PROFILE}/agent.sqlite`);
 }

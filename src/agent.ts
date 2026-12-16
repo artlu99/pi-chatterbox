@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AssistantEntry, Harness, ResetEntry, createRegistry, type AgentChange, type Conversation } from "@earendil-works/pi-durable";
+import { AssistantEntry, Harness, ResetEntry, createRegistry, type AgentChange, type Conversation, type Cursor, type EntryId, type Storage } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -11,6 +11,7 @@ import { isRetryableAssistantError, type Api, type AssistantMessage, type Model,
 import { createCompressor, openMemory, type Compressor, type Memory } from "pi-optchat/core";
 import { optchat, SqliteStore, type Read } from "pi-optchat/durable";
 import { waitForMemory } from "./readiness.js";
+import type { DeliveryInput } from "./forward.js";
 import { createSummarizer } from "./summarize.js";
 import { Persona, type PersonaLayer } from "./persona.js";
 import { createAppModels } from "./providers.js";
@@ -133,15 +134,17 @@ export class Agent {
 	readonly harness: Harness;
 	readonly profile: string;
 	private readonly root: Conversation;
+	private readonly storage: Storage;
 	private readonly memory: Memory;
 	private readonly persona: Persona;
 	private readonly detach: () => void;
 	private readonly settleMs: number;
 
-	private constructor(harness: Harness, root: Conversation, memory: Memory, detach: () => void, opts: AgentOptions) {
+	private constructor(harness: Harness, root: Conversation, storage: Storage, memory: Memory, detach: () => void, opts: AgentOptions) {
 		this.harness = harness;
 		this.profile = opts.profile;
 		this.root = root;
+		this.storage = storage;
 		this.memory = memory;
 		this.persona = opts.persona;
 		this.detach = detach;
@@ -268,7 +271,7 @@ export class Agent {
 			// lands mid-backlog would otherwise sit behind the summary builds, typing for minutes.
 			await waitForMemory(memory, { timeoutMs: opts.readyTimeoutMs ?? 300_000, log: console.log });
 
-			return new Agent(harness, root, memory, detach, opts);
+			return new Agent(harness, root, storage, memory, detach, opts);
 		} catch (error) {
 			await harness?.close(ctx).catch(() => {});
 			await memory.close().catch(() => {});
@@ -289,6 +292,37 @@ export class Agent {
 			return answerText(answer as { model?: unknown[] } | undefined);
 		}
 		return `run ended without an answer: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`;
+	}
+
+	/**
+	 * Every input submission of the root conversation with id > since, ascending — the
+	 * journal, as the delivery sweep's source of truth (src/forward.ts). Non-input
+	 * submissions (memory writes, continues) are skipped: only inputs are owed a reply.
+	 */
+	async inputsSince(since: number): Promise<DeliveryInput[]> {
+		const out: DeliveryInput[] = [];
+		let cursor: Cursor | undefined;
+		for (;;) {
+			const page = await this.storage.scanSubmissions({ conversationId: this.root.id, order: "ascending" }, 200, cursor, ctx);
+			for (const submission of page.items) {
+				if (submission.type !== "input" || Number(submission.id) <= since) continue;
+				if (submission.status === "done") {
+					out.push({ id: Number(submission.id), requestId: submission.requestId, status: "done", answerId: Number(submission.answer) });
+				} else if (submission.status === "unanswered") {
+					out.push({ id: Number(submission.id), requestId: submission.requestId, status: "unanswered", reason: submission.reason, detail: submission.detail });
+				} else {
+					out.push({ id: Number(submission.id), requestId: submission.requestId, status: submission.status });
+				}
+			}
+			if (!page.next) return out;
+			cursor = page.next;
+		}
+	}
+
+	/** Journal text of one answer entry, rendered fresh per delivery attempt. */
+	async entryText(entryId: number): Promise<string> {
+		const entry = await this.root.commit((tx) => tx.entry(AssistantEntry, entryId as EntryId), ctx);
+		return answerText(entry as { model?: unknown[] } | undefined);
 	}
 
 	/** The memory view the next request starts from (what the model "remembers"). */

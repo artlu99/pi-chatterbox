@@ -137,7 +137,7 @@ Replies longer than 2000 characters are split at paragraph, line or word boundar
 
 ## Voice replies (PocketTTS)
 
-Point `POCKET_TTS_URL` at a running [PocketTTS](https://github.com/kyutai-labs/pocket-tts) (`pocket-tts serve`, Kyutai's CPU-only TTS) and replies arrive as **voice messages**: the reply text is cleaned of Markdown, sent to `POST /tts`, and the returned WAV becomes an OGG/Opus voice bubble on Discord (`ffmpeg` converts; install it on the VPS), carrying duration and waveform metadata so the bubble renders its real shape. The text is the **fallback** — sent only when audio generation or delivery fails, never alongside the voice message — and the conversation journal always keeps the text; audio never enters it. Audio failures are logged, never reported as errors. Without ffmpeg, the WAV is attached as a plain file instead.
+Point `POCKET_TTS_URL` at a running [PocketTTS](https://github.com/kyutai-labs/pocket-tts) (`pocket-tts serve`, Kyutai's CPU-only TTS) and replies arrive as **voice messages**: the reply text is cleaned of Markdown, sent to `POST /tts`, and the returned WAV becomes an OGG/Opus voice bubble on Discord (`ffmpeg` converts; install it on the VPS), carrying duration and waveform metadata so the bubble renders its real shape. The text is the **fallback** — sent only when audio generation or delivery fails, never alongside the voice message — and the conversation journal always keeps the text; audio never enters it. Audio failures are logged, never reported as errors. Without ffmpeg, the WAV is attached as a plain file instead. Delivery itself is durable (see Durability model): a crash before the send only delays the reply to the next boot or sweep tick, and the voice is re-synthesized then.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
@@ -224,7 +224,8 @@ The rest is deliberately **code, not configuration** — tuned by running the bo
 
 - **One database, one connection.** Pi Durable and OptChat share a single SQLite connection, so memory writes never interleave with a Pi transaction.
 - **Crash recovery.** On boot `harness.resume()` continues unfinished runs. Memory logging is idempotent through per-entry receipts, so a restart logs nothing twice and summarizes nothing again.
-- **Idempotent delivery.** Each inbound message becomes a durable `requestId` (`transport:chat:messageId`). A redelivered message returns the original answer instead of running twice.
+- **Idempotent intake.** Each inbound message becomes a durable `requestId` (`transport:chat:messageId`). A redelivered message returns the original answer instead of running twice.
+- **Durable delivery.** The journal, not the message handler, is the source of truth for what a chat is owed: a sweep (`src/forward.ts`) walks settled input submissions past a cursor file (`delivery-cursor.json`, one number, written atomically after each send) and delivers every reply — voice-first, audio synthesized at delivery time from the journaled text. A crash anywhere between the answer's commit and its send only delays delivery to the next boot or the next 10 s sweep tick. Delivery is at-least-once: a crash in the sliver between send and cursor write re-delivers once.
 - **Graceful shutdown.** Handlers already running finish first, then it waits for in-flight runs, lets OptChat reset the context and remember the last exchange, and gives pending summaries the settle window; anything left is redone on next start. A second Ctrl+C exits at once.
 - **Tools are durable too.** `bash`/`read`/`write`/`edit` run as checkpointed tasks in the profile's `workspace/`. One killed mid-run comes back as an interrupted result rather than silently rerunning.
 
@@ -237,14 +238,14 @@ The rest is deliberately **code, not configuration** — tuned by running the bo
 - Z.ai provider: 8 tests (`src/providers.test.ts`) pin the endpoint on the provider and on every model, the three plan models, the Bearer header and the absence of OpenAI and Anthropic. Against the real endpoint with a dummy key, Z.ai answers `401 token expired or incorrect`, which is its invalid-key reply rather than its no-credentials reply: the request reached `https://api.z.ai/api/anthropic` and the Bearer header was read.
 - Discord transport: 22 tests against a fake client, with no token needed. They cover who is answered (allowlist, DMs vs. @mentions, bots ignored), mention stripping, splitting of long replies, the typing indicator and shutdown. Against the real Discord API, with an invalid token, login fails with a clear message and a non-zero exit.
 - Voice path: a real PocketTTS service returns a valid RIFF WAV from `POST /tts` (2026-12-14); re-verified 2026-12-16 for the cloned-voice routes — `voice_url` with a localhost HTTP server, the `voice_wav` upload of a `.safetensors` file, and the 400 a bare non-built-in identifier gets. The boot log was exercised for a found and a missing identifier on the real voices directory.
-- Node and Bun: with Bun installing the packages, typecheck, the 105 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
+- Node and Bun: with Bun installing the packages, typecheck, the 114 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
 
 Not verified here (needs a real key or bot token): a **real completion from Z.ai** (only that requests reach the endpoint and are rejected for the dummy key), a real summarization by the compactor, how the shipped persona shapes the model's behavior (only that it is in the prompt), a **live Discord session** (a real message received and a real reply delivered), and the Telegram and Slack templates.
 
 ## Known gaps
 
 - **All chats share one profile's memory.** A profile is one endless chat, which suits a personal agent. For separate memories, run one process per profile. For a group chat, give the compactor a speaker-aware prompt (see `pi-optchat` `docs/durable.md`).
-- **After a restart, answers of runs resumed by `resume()` land in the transcript but aren't pushed to the chat.** A `conversation.watch()` forwarder would close this. Since `bun run start` watches `src/`, every saved edit is such a restart.
+- **A message that arrives mid-run queues but is not re-admitted after a restart** — pi-durable places a submission only at admission time, so a queued input stays orphaned until the next admission; re-send it. Once it settles, its reply delivers through the durable sweep. (The older gap this one sat beside — resumed answers committed but never pushed — closed on 2026-12-16 with durable delivery, `src/forward.ts`.)
 - **Text only.** Images aren't passed through `offloadImages`, so keep inputs to text for now. On Discord, a message with no text (only attachments) is ignored, and edited messages don't trigger a new run.
 - **Telegram and Slack are untested stubs**; message length caps are noted in each file.
 
