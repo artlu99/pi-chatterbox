@@ -1,7 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createModels } from "@earendil-works/pi-ai";
-import { CODING_PLAN_MODELS, DEFAULT_ZAI_BASE_URL, ZAI_BASE_URL_ENV, ZAI_API_KEY_ENV, createAppModels, zaiProvider } from "./providers.js";
+import {
+	CODING_PLAN_MODELS,
+	DEFAULT_VENICE_BASE_URL,
+	DEFAULT_ZAI_BASE_URL,
+	ZAI_BASE_URL_ENV,
+	ZAI_API_KEY_ENV,
+	VENICE_API_KEY_ENV,
+	VENICE_BASE_URL_ENV,
+	VENICE_MODELS,
+	VENICE_TOPUP_ENV,
+	VENICE_TOPUP_MAX_PER_PROCESS,
+	VENICE_X402_KEY_ENV,
+	createAppModels,
+	describeVenice,
+	handleLedger402,
+	veniceMode,
+	veniceProvider,
+	veniceTopUpUsd,
+	zaiProvider,
+} from "./providers.js";
 
 const OPENAI_CODING_ENDPOINT = "https://api.z.ai/api/coding/paas/v4";
 
@@ -87,3 +106,164 @@ test("the default model and compactor of .env.example resolve in this registry",
 	assert.ok(models.getModel("zai", "glm-5.4"), "MODEL=zai/glm-5.4");
 	assert.ok(models.getModel("zai", "glm-5.3-flash"), "COMPACTOR_MODEL=zai/glm-5.3-flash");
 });
+
+// — Venice —
+
+const WALLET_KEY = `0x${"11".repeat(32)}`;
+
+const veniceRegistry = (env: Record<string, string | undefined>) => {
+	const models = createModels();
+	models.setProvider(veniceProvider(env));
+	return models;
+};
+
+test("venice is registered with exactly the six pinned models on the OpenAI protocol", () => {
+	const venice = createAppModels({}).getProvider("venice_ai")!;
+	assert.ok(venice, "venice_ai is in the app registry");
+	assert.equal(VENICE_MODELS.length, 6);
+	assert.deepEqual(
+		venice.getModels().map((m) => m.id).sort(),
+		[...VENICE_MODELS].sort(),
+	);
+	for (const model of venice.getModels()) {
+		assert.equal(model.api, "openai-completions");
+		assert.equal(model.baseUrl, DEFAULT_VENICE_BASE_URL);
+	}
+	assert.equal(venice.getModels().find((m) => m.id === "deepseek-v4-flash")?.contextWindow, 1_000_000);
+	const models = createAppModels({});
+	assert.ok(models.getModel("venice_ai", "z-ai-glm-5-3-flash"), "MODEL=venice_ai/z-ai-glm-5-3-flash resolves");
+	assert.ok(models.getModel("venice_ai", "olafangensan-glm-4.7-flash-heretic"), "the private conversation model resolves");
+	assert.ok(models.getModel("venice_ai", "openai-gpt-oss-120b"), "the private compactor model resolves");
+	assert.equal(models.getModel("venice_ai", "venice-uncensored-9"), undefined, "unpinned ids are not offered");
+});
+
+test("VENICE_BASE_URL overrides the endpoint, on the provider and on every model", () => {
+	const custom = "http://127.0.0.1:8443/api/v1";
+	const models = veniceRegistry({ [VENICE_BASE_URL_ENV]: `  ${custom}  ` });
+	assert.equal(models.getProvider("venice_ai")!.baseUrl, custom);
+	assert.ok(models.getModels("venice_ai").every((m) => m.baseUrl === custom));
+});
+
+test("venice auth: Bearer in key mode, empty headers in wallet mode, unconfigured when unset", async () => {
+	assert.equal(await veniceRegistry({}).getAuth("venice_ai"), undefined, "no credential set");
+
+	// Key mode reads the key from the real environment, exactly like zai.
+	await withEnv(VENICE_API_KEY_ENV, "venice-secret", async () => {
+		const auth = await veniceRegistry({}).getAuth("venice_ai");
+		assert.ok(auth);
+		assert.equal(auth.source, VENICE_API_KEY_ENV);
+		assert.deepEqual(auth.auth.headers, { Authorization: "Bearer venice-secret" });
+		assert.equal(auth.auth.apiKey, undefined);
+	});
+
+	const walletAuth = await veniceRegistry({ [VENICE_X402_KEY_ENV]: WALLET_KEY }).getAuth("venice_ai");
+	assert.ok(walletAuth);
+	assert.equal(walletAuth.source, VENICE_X402_KEY_ENV);
+	// The placeholder satisfies pi-ai's auth gate; the fetch wrapper strips it before the wire,
+	// where wallet auth is SIWX-only.
+	assert.deepEqual(walletAuth.auth.headers, { Authorization: "unused" });
+});
+
+test("the API key wins when both venice credentials are set", async () => {
+	assert.equal(veniceMode({ [VENICE_API_KEY_ENV]: "k", [VENICE_X402_KEY_ENV]: WALLET_KEY }), "key");
+	await withEnv(VENICE_API_KEY_ENV, "venice-secret", async () => {
+		const auth = await veniceRegistry({ [VENICE_API_KEY_ENV]: "k", [VENICE_X402_KEY_ENV]: WALLET_KEY }).getAuth("venice_ai");
+		assert.deepEqual(auth?.auth.headers, { Authorization: "Bearer venice-secret" });
+	});
+});
+
+test("a malformed wallet key fails provider construction, before anything opens", () => {
+	assert.throws(() => veniceProvider({ [VENICE_X402_KEY_ENV]: "dummy" }), /64-hex EVM private key/);
+	assert.throws(() => veniceProvider({ [VENICE_X402_KEY_ENV]: `0x${"zz".repeat(32)}` }), /64-hex EVM private key/);
+});
+
+test("the top-up amount: unset/empty/garbage is the $5 default, 0 disables, numbers pass through", () => {
+	assert.equal(veniceTopUpUsd({}), 5);
+	assert.equal(veniceTopUpUsd({ [VENICE_TOPUP_ENV]: "" }), 5);
+	assert.equal(veniceTopUpUsd({ [VENICE_TOPUP_ENV]: "garbage" }), 5);
+	assert.equal(veniceTopUpUsd({ [VENICE_TOPUP_ENV]: "0" }), 0);
+	assert.equal(veniceTopUpUsd({ [VENICE_TOPUP_ENV]: "12.5" }), 12.5);
+	assert.equal(veniceTopUpUsd({ [VENICE_TOPUP_ENV]: " -3 " }), 5, "negative falls back to the default");
+});
+
+/** Handle the 402 dance against a scripted ledger: money logic, so every branch is pinned. */
+function scriptedLedger(script: { topUp?: () => Promise<void>; confirm?: boolean; retryStatus: number }, calls: string[] = []) {
+	return {
+		address: "0xabc",
+		topUp: async () => {
+			calls.push("topUp");
+			await script.topUp?.();
+		},
+		confirmFunded: async () => {
+			calls.push("confirm");
+			return script.confirm ?? true;
+		},
+		fetchAgain: async () => {
+			calls.push("retry");
+			return new Response(null, { status: script.retryStatus });
+		},
+	};
+}
+
+test("handleLedger402: top up, confirm funded, retry once", async () => {
+	const calls: string[] = [];
+	const retried = await handleLedger402(scriptedLedger({ retryStatus: 200 }, calls), 5, { count: 0 });
+	assert.equal(retried.status, 200);
+	assert.deepEqual(calls, ["topUp", "confirm", "retry"]);
+});
+
+test("handleLedger402: disabled top-up fails with the fund-it sentence and never spends", async () => {
+	const calls: string[] = [];
+	await assert.rejects(
+		handleLedger402(scriptedLedger({ retryStatus: 200 }, calls), 0, { count: 0 }),
+		/is empty — fund it with USDC on Base, or set VENICE_X402_TOPUP_USD/,
+	);
+	assert.deepEqual(calls, [], "no spend attempts when disabled");
+});
+
+test("handleLedger402: the per-process cap stops the spend loop", async () => {
+	const calls: string[] = [];
+	await assert.rejects(
+		handleLedger402(scriptedLedger({ retryStatus: 200 }, calls), 5, { count: VENICE_TOPUP_MAX_PER_PROCESS }),
+		/top-up limit for this process/,
+	);
+	assert.deepEqual(calls, []);
+});
+
+test("handleLedger402: a failed or unconfirmed top-up surfaces plainly, and a retry that still 402s gives up", async () => {
+	await assert.rejects(handleLedger402(scriptedLedger({ topUp: async () => { throw new Error("chain down"); }, retryStatus: 200 }), 5, { count: 0 }), /chain down/);
+	await assert.rejects(
+		handleLedger402(scriptedLedger({ confirm: false, retryStatus: 200 }), 5, { count: 0 }),
+		/has not landed yet — retry the message in a moment/,
+	);
+	const calls: string[] = [];
+	await assert.rejects(
+		handleLedger402(scriptedLedger({ retryStatus: 402 }, calls), 5, { count: 0 }),
+		/still refuses paid requests after a top-up/,
+	);
+	assert.deepEqual(calls, ["topUp", "confirm", "retry"], "exactly one retry, no loop");
+});
+
+test("describeVenice names the mode and the armed spending", async () => {
+	assert.match(await describeVenice({}), /no credential set — set VENICE_API_KEY or VENICE_X402_PRIVATE_KEY/);
+	assert.equal(await describeVenice({ [VENICE_API_KEY_ENV]: "k" }), "venice: API key mode");
+	const line = await describeVenice({ [VENICE_X402_KEY_ENV]: WALLET_KEY });
+	assert.match(line, /venice: wallet 0x[0-9a-fA-F]{10}.* on Base; top-up \$5\.00 up to 3× per process/);
+	assert.match(
+		await describeVenice({ [VENICE_X402_KEY_ENV]: WALLET_KEY, [VENICE_TOPUP_ENV]: "0" }),
+		/top-up disabled \(VENICE_X402_TOPUP_USD=0\)/,
+	);
+});
+
+/** Set one env var for the body of a test, then put the old value back. */
+async function withEnv(key: string, value: string | undefined, run: () => Promise<void>): Promise<void> {
+	const saved = process.env[key];
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+	try {
+		await run();
+	} finally {
+		if (saved === undefined) delete process.env[key];
+		else process.env[key] = saved;
+	}
+}

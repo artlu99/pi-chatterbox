@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { resolveCompactorSpec, resolveModelSpec } from "./model.js";
+import { privateMode, resolveCompactorSpec, resolveModelSpec } from "./model.js";
 import { Agent } from "./agent.js";
+import { describeVenice, veniceMode } from "./providers.js";
 import { PocketTts, describeVoice } from "./tts.js";
 import { Forwarder } from "./forward.js";
 import { Persona } from "./persona.js";
@@ -15,7 +16,7 @@ import { acquireProfileLock } from "./single-writer.js";
 if (existsSync(".env")) process.loadEnvFile();
 
 const CHANNEL = (process.env.CHANNEL ?? "cli").toLowerCase();
-/** One profile per process: its own database, memory and instructions. */
+/** One profile per process: its own database, memory and instructions. One shared history by design. */
 const PROFILE = (process.env.OPTCHAT_PROFILE ?? "default").trim().replace(/[^\w.-]+/g, "-") || "default";
 /** Where SOUL.md, IDENTITY.md and ROLE.md live. Point it elsewhere for a different persona per profile. */
 const PERSONA_DIR = path.resolve(process.cwd(), process.env.PERSONA_DIR ?? "persona");
@@ -52,8 +53,19 @@ async function createTransport(): Promise<Transport> {
 
 async function main(): Promise<void> {
 	const model = resolveModelSpec();
-	const compactor = resolveCompactorSpec();
+	const compactor = resolveCompactorSpec(model);
 	console.log(`profile "${PROFILE}" — model ${model.provider}/${model.modelId}, compactor ${compactor.provider}/${compactor.modelId}`);
+	// The sentinel selects the model pair per turn; the history is one shared profile, so
+	// private-era content is a known consideration (strict separation = a distinct OS user).
+	console.log(
+		`privacy: ${privateMode() ? "private pair (sentinel present, re-checked per turn; history is one shared profile)" : "standard pair (no sentinel, re-checked per turn; history is one shared profile)"}`,
+	);
+	if (model.provider === "venice_ai" || compactor.provider === "venice_ai") {
+		console.log(await describeVenice());
+		if (compactor.provider === "venice_ai" && veniceMode() === "wallet") {
+			console.warn("warning: the compactor writes every summary with a paid venice call — wallet mode spends real money per message");
+		}
+	}
 
 	// First, so a bad channel configuration fails before the profile database is opened.
 	const transport = await createTransport();
@@ -129,6 +141,9 @@ async function main(): Promise<void> {
 		console.log(`[${transport.name}/${msg.chatId}] ${who}${msg.text}`);
 		const started = Date.now();
 		try {
+			// The sentinel is re-checked per turn; a flip drains pending summaries under the old
+			// compactor before swapping, so no pending message is ever built by the other provider.
+			await agent.applyModelPair();
 			await agent.ask(msg.text, requestId);
 			console.log(`[${transport.name}/${msg.chatId}] replied in ${((Date.now() - started) / 1000).toFixed(1)} s`);
 			// The sweep delivers this answer (and anything else the journal owes), voice-first.

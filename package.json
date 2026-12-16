@@ -18,7 +18,8 @@
     "@earendil-works/pi-durable": "^1.10.0",
     "discord.js": "^14.28.1",
     "pi-optchat": "^0.12.13",
-    "typebox": "^1.4.9"
+    "typebox": "^1.4.9",
+    "venice-x402-client": "^0.2.0"
   },
   "devDependencies": {
     "@types/node": "^26",

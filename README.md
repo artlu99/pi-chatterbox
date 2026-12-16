@@ -44,8 +44,8 @@ src/
 ├── index.ts               # entrypoint: loads .env, boots the profile + chosen channel
 ├── agent.ts               # durable core: one SQLite connection for Pi Durable AND OptChat memory
 ├── persona.ts             # SOUL.md / IDENTITY.md / ROLE.md as the leading prompt sections
-├── model.ts               # MODEL / COMPACTOR_MODEL overrides + their defaults
-├── providers.ts           # the model registry: Z.ai's Coding Plan over the Anthropic protocol, no OpenAI or Anthropic (+ providers.test.ts)
+├── model.ts               # the two privacy paths' model pairs from .env + the .private sentinel (+ model.test.ts)
+├── providers.ts           # the model registry: Z.ai's Coding Plan (Anthropic protocol) + Venice.ai (OpenAI protocol, key or x402 wallet), no OpenAI or Anthropic (+ providers.test.ts)
 ├── tts.ts                 # PocketTTS client: voice replies (+ tts.test.ts)
 ├── audio.ts               # WAV duration + ffmpeg WAV → OGG/Opus (+ audio.test.ts)
 └── transport/
@@ -54,7 +54,7 @@ src/
     ├── discord.ts         # Discord transport on discord.js (+ discord.test.ts, 22 tests)
     ├── telegram.ts        # template — needs `bun add telegraf` + TELEGRAM_BOT_TOKEN
     └── slack.ts           # template — needs `bun add @slack/bolt` + tokens, Socket Mode
-e2e/                        # the e2e suite: the real entrypoint against fake Discord / Z.ai / PocketTTS
+e2e/                        # the e2e suite: the real entrypoint against fake Discord / Z.ai / PocketTTS / Venice
 persona/
 ├── SOUL.md                # character
 ├── IDENTITY.md            # the ID card
@@ -104,9 +104,10 @@ The box never sees the real value. The secret arrives as a **placeholder environ
 
 **Anywhere else — rewrite `.env` or export real vars.** On a plain machine (the prod server's OpenBao `.env` rewrite, CI, a laptop) there is no proxy: real values go into `.env` directly, or into the environment, which still wins.
 
-Three footnotes:
+Four footnotes:
 
 - **`DISCORD_BOT_TOKEN` cannot ride the instabox proxy.** The gateway login carries the token inside the WebSocket identify payload, not in an HTTPS header, so there is nothing for the proxy to swap. Wherever the Discord channel actually runs, its real token goes in `.env` (or the environment) directly. (REST calls would work through the proxy; the gateway does not.)
+- **`VENICE_X402_PRIVATE_KEY` cannot ride it either, for a deeper reason.** The wallet key signs every request *locally* (SIWX) before any header exists; the proxy swaps placeholders only inside HTTPS request headers and never delivers the real value into the process. A placeholder env var would fail the boot's key-format check outright. The real key goes in `.env` (git-ignored) or the environment. `VENICE_API_KEY`, by contrast, rides a Bearer header exactly like `ZAI_API_KEY` and is Secret-eligible with a dummy in `.env`.
 - **A 401 on the first request means neither source delivered.** Check `instabox secrets show <box>` for the selection and proxy status (it never prints values), and restart the process from a fresh shell so the placeholder is in its environment.
 - **Node rejects the proxy's certificate (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`) until it is told about it.** The proxy terminates HTTPS with its own CA, which is installed in the system trust store — but Node ignores that store and ships its own bundle. In the shell that starts the agent: `export NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/instabox-proxy.crt` (instabox machines; the `.bashrc` on this box already does). Until a Secret is selected for a host, its traffic isn't intercepted and plain Node works — a 401 from the model endpoint before the selection is not this failure.
 
@@ -181,12 +182,19 @@ Discord's voice bubble rendering is untested against a live bot; the audio path 
 
 ## Models and providers
 
-The default is Z.ai's **GLM Coding Plan**, reached through Z.ai's Anthropic-compatible endpoint with pi-ai's Anthropic adapter (`src/providers.ts`).
+Model choices live in `.env` — **two parallel paths, selected by a sentinel file**:
+
+- **Standard (non-private):** `MODEL=zai/glm-5.4` for conversation, `COMPACTOR_MODEL=zai/glm-5.3-flash` for summaries — Z.ai's GLM Coding Plan over its Anthropic-compatible endpoint with pi-ai's Anthropic adapter (`src/providers.ts`).
+- **Private:** `MODEL_PRIVATE=venice_ai/olafangensan-glm-4.7-flash-heretic` for conversation, `COMPACTOR_PRIVATE=venice_ai/openai-gpt-oss-120b` for summaries — Venice's private-tier models, so conversation and summaries never reach Z.ai.
+- **The switch is the sentinel file `.private` next to `.env`** — existence only, `/.private` is git-ignored, so the privacy choice never lands in a commit. Present → the private pair (`MODEL_PRIVATE`/`COMPACTOR_PRIVATE`); absent → the standard pair. It is re-checked **before every turn**: `touch .private` flips the pair on the next message, delete it to flip back — no restart. The boot log names the mode and every flip is logged (`privacy flip: …`); a missing variable for the active path fails that turn with an actionable message. `PRIVATE_SENTINEL` overrides the file's path (the e2e suite's seam).
+- **The one shared history — a known consideration.** All eras write one profile's memory tree, and every request carries the view (summaries of the whole history) to whichever provider serves the turn. So private-era summaries do reach Z.ai after a flip back, and `zoom`/`search` can pull private originals into a standard-era context. What the flip *does* guarantee: pending summaries drain under the old compactor before a swap, so a private message is never *summarized* by the other provider. For strict separation, run the private era as a **distinct OS user in a separate checkout** with `chmod 700` on its data — safe from other users, not from `root`.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `MODEL` | `zai/glm-5.4` (code) | Override with `provider/model-id` to use another provider of the registry |
-| `COMPACTOR_MODEL` | `zai/glm-5.3-flash` (code) | The model that writes OptChat's summary lines — deliberately the plan's cheapest |
+| `MODEL` | — | Standard path: the conversation model, `provider/model-id` |
+| `COMPACTOR_MODEL` | `MODEL` | Standard path: the summary model — deliberately the plan's cheapest |
+| `MODEL_PRIVATE` | — | Private path: the conversation model |
+| `COMPACTOR_PRIVATE` | `MODEL_PRIVATE` | Private path: the summary model |
 | `ZAI_API_KEY` | — | Your Coding Plan key, sent as a Bearer token |
 | `ZAI_ANTHROPIC_BASE_URL` | `https://api.z.ai/api/anthropic` | Only if Z.ai moves its endpoint |
 
@@ -197,6 +205,23 @@ The default is Z.ai's **GLM Coding Plan**, reached through Z.ai's Anthropic-comp
 
 OpenAI and Anthropic are removed from the registry. pi-ai's other built-in providers (OpenRouter, Google, Groq, xAI, DeepSeek, Mistral, Together, NVIDIA and the rest) remain available: set `MODEL` and the matching key. For the Chinese Coding Plan, point `ZAI_ANTHROPIC_BASE_URL` at `https://open.bigmodel.cn/api/anthropic`. That host answers, but it has not been tried with a key.
 
+### Venice.ai — the parallel provider
+
+`MODEL_PRIVATE=venice_ai/<id>` (or `MODEL=venice_ai/<id>`) switches the bot to [Venice.ai](https://venice.ai)'s OpenAI-compatible API (`src/providers.ts`), with either credential:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `VENICE_API_KEY` | — | Key mode: a Venice API key, sent as a Bearer token |
+| `VENICE_X402_PRIVATE_KEY` | — | Wallet mode: a 0x-prefixed EVM private key; signs every request locally (SIWX) and spends the wallet's prepaid USDC ledger on Base |
+| `VENICE_X402_TOPUP_USD` | `5` | Assisted top-up when the ledger runs dry (0 disables); at most 3 per process |
+| `VENICE_BASE_URL` | `https://api.venice.ai/api/v1` | Endpoint override — the e2e suite's seam |
+
+- **The API key wins when both credentials are set** (logged at boot); with neither, the provider registers but the first request fails plainly.
+- **Pinned catalog, offline boot:** exactly six models are offered — `deepseek-v4-flash`, `deepseek-v4-pro`, `venice-uncensored-1-2`, `z-ai-glm-5-3-flash`, plus the private pair `olafangensan-glm-4.7-flash-heretic` (200K context) and `openai-gpt-oss-120b` (128K) — with context windows and per-1M-token prices from docs.venice.ai (2026-12-16). The base URL carries `/api/v1` on purpose: the OpenAI SDK appends `/chat/completions` to it, so a `/v1`-less URL 404s. Venice adds and retires models often; a retired pin fails at boot listing what is offered, and the catalog is refreshed by hand.
+- **Wallet mode is x402 with a twist:** completions are never paid per request. Every call carries a fresh `SIGN-IN-WITH-X` header (single-use, 5-minute validity) and debits Venice's internal USDC ledger — `X-Balance-Remaining` rides responses (debug log; one warn below $1). When the ledger runs dry, the wrapper confirms the balance, tops up through the actual x402 dance (402 challenge → signed payment → credit), **waits until the ledger can consume** (settlement can lag seconds), and retries the same request once — the conversation never notices. The per-process cap and the top-up amount bound the auto-spend; with top-up disabled or the cap spent, the run fails in plain words naming the wallet and the knob, and nothing is spent.
+- **Wallet mode sends no Bearer:** pi-ai's auth gate is satisfied with a placeholder that the wallet fetch wrapper strips before the wire. The client library (`venice-x402-client`, ethers + x402) loads on the first wallet request, so key-mode boots never pay for it.
+- Pointing `COMPACTOR_MODEL` at a venice model in wallet mode is real money per summary — boot warns.
+
 ## Configuration
 
 | Variable | Default | What it does |
@@ -206,7 +231,7 @@ OpenAI and Anthropic are removed from the registry. pi-ai's other built-in provi
 | `PERSONA_DIR` | `persona` | Directory holding `SOUL.md`, `IDENTITY.md`, `ROLE.md` |
 | `SYSTEM_PROMPT` | none | Extra instructions, rendered after the persona and the memory docs |
 | `DISCORD_*` | — | See [Discord](#discord) |
-| `MODEL`, `COMPACTOR_MODEL`, `ZAI_*` | — | See [Models and providers](#models-and-providers) |
+| `MODEL`, `COMPACTOR_MODEL`, `ZAI_*`, `VENICE_*` | — | See [Models and providers](#models-and-providers) |
 | `POCKET_TTS_URL`, `TTS_VOICE`, `TTS_VOICE_DIR` | — | See [Voice replies](#voice-replies-pockettts) |
 
 The rest is deliberately **code, not configuration** — tuned by running the bot, so `.env` carries only user settings:
@@ -246,12 +271,13 @@ What the instances **share**, by design: the Z.ai plan's requests-per-minute lim
 - Restart on the same profile: the next request's view contains the previous exchange.
 - Persona: leads the prompt (`SOUL.md`, `IDENTITY.md`, `ROLE.md`, then OptChat's doc, then `SYSTEM_PROMPT`); an edit mid-process reaches the next request as a minimal system-entry patch; an unreadable file keeps its last shown text and is reported, without stopping the boot or the request.
 - Z.ai provider: 8 tests (`src/providers.test.ts`) pin the endpoint on the provider and on every model, the three plan models, the Bearer header and the absence of OpenAI and Anthropic. Against the real endpoint with a dummy key, Z.ai answers `401 token expired or incorrect`, which is its invalid-key reply rather than its no-credentials reply: the request reached `https://api.z.ai/api/anthropic` and the Bearer header was read.
+- Venice provider: `src/providers.test.ts` pins the four-model catalog on the OpenAI protocol, the base-URL override, Bearer auth in key mode, the placeholder-auth strip and key-wins in wallet mode, a malformed wallet key failing at boot, the top-up amount parsing, and every branch of the 402 ledger handler (top-up → confirm-funded → retry-once; disabled; capped; failed top-up; a retry that still 402s). E2e (`e2e/venice.test.ts`) runs the real bot against a fake Venice: a key-mode turn with the Bearer on the wire; an empty ledger topped up over x402 mid-turn (fresh SIWX header on the retry, exactly one signed payment, the reply delivered); a disabled top-up failing in plain words with nothing spent. Against the real endpoint with a dummy key, Venice answers `401 "Authentication failed"` — the request reached `api.venice.ai` and the Bearer header was read.
 - Discord transport: 22 tests against a fake client, with no token needed. They cover who is answered (allowlist, DMs vs. @mentions, bots ignored), mention stripping, splitting of long replies, the typing indicator and shutdown. Against the real Discord API, with an invalid token, login fails with a clear message and a non-zero exit.
-- E2e, the live path without real Discord (`bun run test:e2e`, `e2e/`): the real `src/index.ts` runs as a child process against a fake Discord (gateway WebSocket + REST on one port, reached via `DISCORD_API_BASE` — the gateway connects wherever `/gateway/bot` answers), a fake Z.ai (Anthropic Messages SSE on `ZAI_ANTHROPIC_BASE_URL`) and a fake PocketTTS. Three scenarios: a full turn — allowlist refusal, the real prompt wiring, the reply delivered through journal and sweep, the summarizer's line gating the next turn's prompt, the delivery cursor, the profile lock refusing a second writer, graceful shutdown; voice-first delivery (real ffmpeg OGG, voice flags and waveform on the wire) with the gate falling back to text on a link; and an answer committed while delivery failed, redelivered from the journal by the next boot's sweep.
+- E2e, the live path without real Discord (`bun run test:e2e`, `e2e/`): the real `src/index.ts` runs as a child process against a fake Discord (gateway WebSocket + REST on one port, reached via `DISCORD_API_BASE` — the gateway connects wherever `/gateway/bot` answers), a fake Z.ai (Anthropic Messages SSE on `ZAI_ANTHROPIC_BASE_URL`), a fake PocketTTS and a fake Venice (OpenAI SSE + the SIWX/ledger front doors on `VENICE_BASE_URL`). Six scenarios: a full turn — allowlist refusal, the real prompt wiring, the reply delivered through journal and sweep, the summarizer's line gating the next turn's prompt, the delivery cursor, the profile lock refusing a second writer, graceful shutdown; voice-first delivery (real ffmpeg OGG, voice flags and waveform on the wire) with the gate falling back to text on a link; an answer committed while delivery failed, redelivered from the journal by the next boot's sweep; and the three Venice scenarios above.
 - Voice path: a real PocketTTS service returns a valid RIFF WAV from `POST /tts` (2026-12-14); re-verified 2026-12-16 for the cloned-voice routes — `voice_url` with a localhost HTTP server, the `voice_wav` upload of a `.safetensors` file, and the 400 a bare non-built-in identifier gets. The boot log was exercised for a found and a missing identifier on the real voices directory.
-- Node and Bun: with Bun installing the packages, typecheck, the 114 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
+- Node and Bun: with Bun installing the packages, typecheck, the 125 tests and the smoke test pass on Node 26.15.0 (the `engines` floor since 2026-12-16; before that 22.13–25 were verified with the hand-rolled loader). `bun run` executes the scripts with the real Node on the PATH.
 
-Not verified here (needs a real key or bot token): a **real completion from Z.ai** (the e2e suite exercises the whole request path against a canned endpoint, not the real model's behavior), how the shipped persona shapes the model's behavior (only that it is in the prompt), a **live Discord session** (the e2e suite covers a full message-in → reply-out turn against a fake gateway + REST, not Discord's rate limits, reconnects or message edge cases), and the Telegram and Slack templates.
+Not verified here (needs a real key or bot token): a **real completion from Z.ai** (the e2e suite exercises the whole request path against a canned endpoint, not the real model's behavior), how the shipped persona shapes the model's behavior (only that it is in the prompt), a **live Discord session** (the e2e suite covers a full message-in → reply-out turn against a fake gateway + REST, not Discord's rate limits, reconnects or message edge cases), and the Telegram and Slack templates. **Venice's live wallet path**: a real completion in either mode, a real ledger debit or top-up on Base, and a live wallet-authenticated stream — the e2e wallet dance runs against a fake ledger; the only real-credential contact so far is the dummy-key 401.
 
 ## Known gaps
 
@@ -259,6 +285,7 @@ Not verified here (needs a real key or bot token): a **real completion from Z.ai
 - **A message that arrives mid-run queues but is not re-admitted after a restart** — pi-durable places a submission only at admission time, so a queued input stays orphaned until the next admission; re-send it. Once it settles, its reply delivers through the durable sweep. (The older gap this one sat beside — resumed answers committed but never pushed — closed on 2026-12-16 with durable delivery, `src/forward.ts`.)
 - **Text only.** Images aren't passed through `offloadImages`, so keep inputs to text for now. On Discord, a message with no text (only attachments) is ignored, and edited messages don't trigger a new run.
 - **Telegram and Slack are untested stubs**; message length caps are noted in each file.
+- **No encryption at rest.** Chats live in `data/profiles/<name>/agent.sqlite` in plaintext. A possible route forward is `better-sqlite3-multiple-ciphers` (better-sqlite3 with SQLCipher/wxsqlite3 compiled in — sync API, fits the shared `node:sqlite` connection in `src/agent.ts`); note that by current construction journald still holds chat plaintext for 7 days (`journalctl -u pi-chatterbox`, see the retention drop-in), so it covers the database only.
 
 ## Notes
 

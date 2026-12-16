@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { ModelSpec } from "./agent.js";
 
 function parseModel(raw: string, variable: string): ModelSpec {
@@ -9,17 +11,35 @@ function parseModel(raw: string, variable: string): ModelSpec {
 	return { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1) };
 }
 
-/** The default model: the plan's flagship. Override with MODEL="provider/model-id". */
-export const DEFAULT_MODEL = "zai/glm-5.4";
-/** The model that writes OptChat's summary lines — deliberately the plan's cheapest. Override with COMPACTOR_MODEL. */
-export const DEFAULT_COMPACTOR = "zai/glm-5.3-flash";
+/**
+ * The privacy switch is a sentinel file next to `.env`, not a config value: its mere
+ * existence picks the model pair, so the private choice never lands in a committed file.
+ * `PRIVATE_SENTINEL` overrides the path (the e2e suite's seam, like DISCORD_API_BASE).
+ */
+export const PRIVATE_SENTINEL = ".private";
 
-/** MODEL="provider/model-id" (everything after the first / is the model id); defaults to DEFAULT_MODEL. */
-export function resolveModelSpec(): ModelSpec {
-	return parseModel(process.env.MODEL?.trim() || DEFAULT_MODEL, "MODEL");
+/** True when the sentinel exists: the private pair (MODEL_PRIVATE/COMPACTOR_PRIVATE) is live. */
+export function privateMode(): boolean {
+	const file = process.env.PRIVATE_SENTINEL?.trim() || join(process.cwd(), PRIVATE_SENTINEL);
+	return existsSync(file);
 }
 
-/** COMPACTOR_MODEL="provider/model-id" for OptChat's summaries; defaults to DEFAULT_COMPACTOR. */
-export function resolveCompactorSpec(): ModelSpec {
-	return parseModel(process.env.COMPACTOR_MODEL?.trim() || DEFAULT_COMPACTOR, "COMPACTOR_MODEL");
+/** MODEL="provider/model-id" from the active path's variable; missing = actionable boot failure. */
+export function resolveModelSpec(): ModelSpec {
+	const priv = privateMode();
+	const name = priv ? "MODEL_PRIVATE" : "MODEL";
+	const raw = process.env[name]?.trim();
+	if (raw) return parseModel(raw, name);
+	throw new Error(
+		priv
+			? `MODEL_PRIVATE is not set, but the ${PRIVATE_SENTINEL} sentinel selects the private path — set MODEL_PRIVATE=venice_ai/<model> in .env (or remove the sentinel for the standard pair)`
+			: `No MODEL set — set MODEL=zai/glm-5.4 and MODEL_PRIVATE=venice_ai/<model> in .env (touch the ${PRIVATE_SENTINEL} sentinel to run the private pair)`,
+	);
+}
+
+/** The active path's summary model; unset falls back to that path's conversation model. */
+export function resolveCompactorSpec(main: ModelSpec): ModelSpec {
+	const name = privateMode() ? "COMPACTOR_PRIVATE" : "COMPACTOR_MODEL";
+	const raw = process.env[name]?.trim();
+	return raw ? parseModel(raw, name) : main;
 }

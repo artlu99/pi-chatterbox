@@ -9,3 +9,4 @@
 - [ ] x402 integration with Venice.ai
 - [ ] TG / Slack — both transports are templates (dynamic imports, untested). Telegram first: Bot API + OGG voice messages via the existing sendVoice contract; Slack is the larger build
 - [ ] Apron chat replaces Discord — Apron = the chat platform the bot has been studying (docs in /tmp/apron/): no native voice bubbles or DMs, but audio plays as playable `og.audio`/`og.video` embeds — so a transport can still deliver voice replies as playable embeds, just not the waveform bubble (corrected 2026-12-15)
+- [ ] revisit encryption at rest — chats are plaintext SQLite today (README "Known gaps"); `better-sqlite3-multiple-ciphers` is the candidate route, journald's 7-day plaintext retention is part of the scope (added 2026-12-16)

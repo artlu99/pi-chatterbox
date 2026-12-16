@@ -358,12 +358,130 @@ export class FakeTts {
 	}
 }
 
+/**
+ * Fake Venice: OpenAI-compatible `/api/v1/chat/completions` behind either an API-key front
+ * door (Bearer) or the wallet one (a fresh `SIGN-IN-WITH-X` header per request), debiting a
+ * prepaid ledger per served call, plus the `/api/v1/x402` balance and top-up routes. The
+ * top-up 402 speaks the body shape venice-x402-client 0.2.0 parses (`{x402Version, accepts}`);
+ * the paid retry carries `X-402-Payment`, which credits the ledger.
+ */
+export class FakeVenice {
+	readonly server: Server;
+	readonly port!: number;
+	/** USD in the prepaid ledger — starts broke on purpose, so the wallet scenario lives off the top-up dance. */
+	balanceUsd = 0;
+	/** The reply text for a served chat turn. */
+	chatReply = () => "VENICE-REPLY";
+	/** Every chat request: which front door it used, and the parsed body. */
+	readonly chatRequests: Array<{ authorization: string | undefined; siwx: string | undefined; body: Record<string, unknown> }> = [];
+	/** The SIWX headers of every wallet-authenticated attempt, in arrival order (freshness = unequal). */
+	readonly siwxHeaders: string[] = [];
+	/** The `X-402-Payment` headers of top-ups the fake accepted. */
+	readonly paymentHeaders: string[] = [];
+	/** Balance-route addresses requested. */
+	readonly balanceFetches: string[] = [];
+	private topUpChallenges = 0;
+	get topUpAttempts(): number {
+		return this.topUpChallenges + this.paymentHeaders.length;
+	}
+
+	constructor() {
+		this.server = createServer((req, res) => void this.handle(req, res));
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+
+	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const path = new URL(req.url ?? "/", "http://localhost").pathname;
+		const authorization = req.headers.authorization;
+		const siwx = (req.headers["sign-in-with-x"] ?? req.headers["x-sign-in-with-x"]) as string | undefined;
+		if (req.method === "POST" && path === "/api/v1/chat/completions") {
+			const body = JSON.parse((await readBody(req)).toString("utf8") || "{}") as Record<string, unknown>;
+			this.chatRequests.push({ authorization, siwx, body });
+			if (authorization) return this.serve(res);
+			if (siwx) {
+				this.siwxHeaders.push(siwx);
+				if (this.balanceUsd < 0.02) {
+					return json(res, 402, { error: { message: "Authentication required" }, extensions: { nonce: `e2e-${Date.now()}` } });
+				}
+				this.balanceUsd -= 0.01;
+				res.writeHead(200, { "content-type": "text/event-stream", "x-balance-remaining": this.balanceUsd.toFixed(2) });
+				res.end(this.sseBody());
+				return;
+			}
+			return json(res, 401, { error: { message: "Authentication failed" } });
+		}
+		if (req.method === "GET" && path.startsWith("/api/v1/x402/balance/")) {
+			this.balanceFetches.push(path);
+			return json(res, 200, {
+				data: { balanceUsd: this.balanceUsd, diemBalanceUsd: 0, canConsume: this.balanceUsd >= 0.02, minimumTopUpUsd: 5, suggestedTopUpUsd: 5 },
+			});
+		}
+		if (req.method === "POST" && path === "/api/v1/x402/top-up") {
+			const payment = req.headers["x-402-payment"] as string | undefined;
+			if (!payment) {
+				this.topUpChallenges++;
+				return json(res, 402, {
+					x402Version: 1,
+					error: "insufficient balance",
+					accepts: [{
+						scheme: "exact",
+						network: "base",
+						payTo: "0xE2e0000000000000000000000000000000000001",
+						amount: "5000000", // $5.00 in USDC base units — the challenge's minimum
+						maxAmountRequired: "5000000",
+						asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+						resource: `http://127.0.0.1:${this.port}/api/v1/x402/top-up`,
+						description: "Venice credit top-up",
+						mimeType: "application/json",
+						maxTimeoutSeconds: 60,
+						extra: { name: "USD Coin", version: "2" },
+					}],
+				});
+			}
+			this.paymentHeaders.push(payment);
+			this.balanceUsd += 5;
+			return json(res, 200, { data: { newBalance: this.balanceUsd } });
+		}
+		json(res, 404, { message: `e2e fake venice has no route for ${req.method} ${path}` });
+	}
+
+	private serve(res: ServerResponse): void {
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.end(this.sseBody());
+	}
+
+	/** OpenAI-style SSE: a reasoning delta, the text delta, the stop — like Venice's DeepSeek-style models. */
+	private sseBody(): string {
+		const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+			`data: ${JSON.stringify({ id: "chatcmpl-e2e", object: "chat.completion.chunk", created: 1, model: "deepseek-v4-flash", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+		return [
+			chunk({ reasoning_content: "canned venice reasoning" }, null),
+			chunk({ content: this.chatReply() }, null),
+			chunk({}, "stop"),
+			"data: [DONE]\n\n",
+		].join("");
+	}
+}
+
 export interface BotOptions {
 	profile: string;
-	modelPort: number;
+	/** Fake Z.ai port; unset only when the scenario keeps the compactor away from the network. */
+	modelPort?: number;
 	discordPort: number;
 	/** Fake PocketTTS URL; unset or "" runs voice-off. */
 	ttsUrl?: string;
+	/** Extra env for the child, merged last — MODEL, COMPACTOR_MODEL, VENICE_*, … */
+	extraEnv?: Record<string, string | undefined>;
 }
 
 export interface Bot {
@@ -380,7 +498,7 @@ export function spawnBot(options: BotOptions): Bot {
 		CHANNEL: "discord",
 		OPTCHAT_PROFILE: options.profile,
 		MODEL: "zai/glm-5.4",
-		ZAI_ANTHROPIC_BASE_URL: `http://127.0.0.1:${options.modelPort}`,
+		ZAI_ANTHROPIC_BASE_URL: options.modelPort ? `http://127.0.0.1:${options.modelPort}` : "",
 		ZAI_API_KEY: "e2e-dummy-key",
 		DISCORD_BOT_TOKEN: "e2e-fake-token",
 		DISCORD_ALLOWED_USER_IDS: OWNER_ID,
@@ -390,6 +508,7 @@ export function spawnBot(options: BotOptions): Bot {
 		TTS_VOICE: "",
 		TTS_VOICE_DIR: "",
 		SYSTEM_PROMPT: "",
+		...options.extraEnv,
 	};
 	const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
 		cwd: REPO_ROOT,

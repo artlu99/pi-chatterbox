@@ -14,6 +14,7 @@ import { waitForMemory } from "./readiness.js";
 import type { DeliveryInput } from "./forward.js";
 import { createSummarizer } from "./summarize.js";
 import { Persona, type PersonaLayer } from "./persona.js";
+import { privateMode, resolveCompactorSpec, resolveModelSpec } from "./model.js";
 import { createAppModels } from "./providers.js";
 
 const ctx: Context = BACKGROUND_CONTEXT;
@@ -91,32 +92,42 @@ interface ResolvedModels {
 }
 
 /**
- * The model registry, with MODEL and COMPACTOR_MODEL checked against what their providers
- * serve. Done before anything is opened or written, and naming what the provider does list:
- * a model it doesn't would otherwise fail at the first request with a provider error.
+ * Check a model pair against what their providers serve, naming what the provider does list:
+ * a model it doesn't would otherwise fail at the first request with a provider error. `vars`
+ * names the env variables for the error messages (the private path reads different names).
  */
-function resolveModels(opts: AgentOptions): ResolvedModels {
-	const models = createAppModels(); // pi-ai's built-ins, minus OpenAI, Anthropic swapped for Z.ai's adapter
-
-	const provider = models.getProvider(opts.model.provider);
+function resolvePair(
+	models: ReturnType<typeof createAppModels>,
+	model: ModelSpec,
+	compactorSpec: ModelSpec,
+	vars: { model: string; compactor: string } = { model: "MODEL", compactor: "COMPACTOR_MODEL" },
+): { main: Model<Api>; compactor: Model<Api> } {
+	const provider = models.getProvider(model.provider);
 	if (!provider) {
-		throw new Error(`No provider "${opts.model.provider}" for MODEL. Known: ${models.getProviders().map((p) => p.id).join(", ")}`);
+		throw new Error(`No provider "${model.provider}" for ${vars.model}. Known: ${models.getProviders().map((p) => p.id).join(", ")}`);
 	}
-	const mainModel = models.getModel(opts.model.provider, opts.model.modelId) as Model<Api> | undefined;
+	const mainModel = models.getModel(model.provider, model.modelId) as Model<Api> | undefined;
 	if (!mainModel) {
-		throw new Error(`${provider.name} does not list ${opts.model.modelId}. It serves: ${provider.getModels().map((m) => m.id).join(", ")}`);
+		throw new Error(`${provider.name} does not list ${model.modelId}. It serves: ${provider.getModels().map((m) => m.id).join(", ")}`);
 	}
-	// The endpoint that will answer is worth seeing: on Z.ai it decides protocol and billing.
-	console.log(`model ${opts.model.provider}/${opts.model.modelId} → ${provider.baseUrl ?? "(the provider's default endpoint)"}`);
-
-	const compactorSpec = opts.compactor ?? opts.model;
-	const compactor = (compactorSpec === opts.model ? mainModel : models.getModel(compactorSpec.provider, compactorSpec.modelId)) as Model<Api> | undefined;
+	const compactor = (compactorSpec === model ? mainModel : models.getModel(compactorSpec.provider, compactorSpec.modelId)) as Model<Api> | undefined;
 	if (!compactor) {
 		throw new Error(
 			`Compactor model ${compactorSpec.provider}/${compactorSpec.modelId} is not in this registry; ` +
-				`set COMPACTOR_MODEL to a model its provider serves`,
+				`set ${vars.compactor} to a model its provider serves`,
 		);
 	}
+	return { main: mainModel, compactor };
+}
+
+function resolveModels(opts: AgentOptions): ResolvedModels {
+	const models = createAppModels(); // pi-ai's built-ins, minus OpenAI, Anthropic swapped for Z.ai's adapter
+	// The pair the sentinel selected reads different variable names; the errors should name them.
+	const vars = privateMode() ? { model: "MODEL_PRIVATE", compactor: "COMPACTOR_PRIVATE" } : { model: "MODEL", compactor: "COMPACTOR_MODEL" };
+	const { compactor } = resolvePair(models, opts.model, opts.compactor ?? opts.model, vars);
+	// The endpoint that will answer is worth seeing: on Z.ai it decides protocol and billing.
+	const provider = models.getProvider(opts.model.provider)!;
+	console.log(`model ${opts.model.provider}/${opts.model.modelId} → ${provider.baseUrl ?? "(the provider's default endpoint)"}`);
 	return { models, compactor };
 }
 
@@ -140,7 +151,13 @@ export class Agent {
 	private readonly detach: () => void;
 	private readonly settleMs: number;
 
-	private constructor(harness: Harness, root: Conversation, storage: Storage, memory: Memory, detach: () => void, opts: AgentOptions) {
+	private readonly models: ReturnType<typeof createAppModels>;
+	/** The compactor model of the currently applied era — every summary build reads it fresh. */
+	private readonly active: { compactor: Model<Api> };
+	/** The last model pair successfully applied; a turn re-resolves the sentinel against it. */
+	private pair: { model: ModelSpec; compactor: ModelSpec };
+
+	private constructor(harness: Harness, root: Conversation, storage: Storage, memory: Memory, detach: () => void, models: ReturnType<typeof createAppModels>, active: { compactor: Model<Api> }, opts: AgentOptions) {
 		this.harness = harness;
 		this.profile = opts.profile;
 		this.root = root;
@@ -149,6 +166,10 @@ export class Agent {
 		this.persona = opts.persona;
 		this.detach = detach;
 		this.settleMs = opts.settleMs ?? 10_000;
+		this.models = models;
+		// The same object the summarizer closures captured in boot(): the flip swaps THIS box.
+		this.active = active;
+		this.pair = { model: opts.model, compactor: opts.compactor ?? opts.model };
 	}
 
 	static async open(opts: AgentOptions): Promise<Agent> {
@@ -184,7 +205,8 @@ export class Agent {
 		resolved: ResolvedModels,
 	): Promise<Agent> {
 		const storage = await SqliteStorage.open(db);
-		const { models, compactor } = resolved;
+		const { models } = resolved;
+		const active = { compactor: resolved.compactor };
 		const onUsage = (reply: AssistantMessage) => {
 			// Rate-limited attempts report zero usage; logging those would scroll on every retry (the
 			// memory retries pending summaries). Real failures surface via the warn callback.
@@ -196,14 +218,15 @@ export class Agent {
 		// needed for — a message with images, which its task attaches to the request.
 		const withImages = createCompressor({
 			model: () => ({
-				model: compactor,
+				model: active.compactor,
 				reasoning: COMPACTOR_REASONING === "off" ? undefined : COMPACTOR_REASONING,
 				stream: (model, context, options) => models.streamSimple(model, context, { ...options, maxTokens: COMPACTOR_MAX_TOKENS }),
 			}),
 			retryable: isRetryableAssistantError,
 			onUsage,
 		});
-		const summarize = createSummarizer({ model: compactor, stream: models, onUsage });
+		// `model` as a getter: the summarizer reads it per build, so a sentinel flip swaps it live.
+		const summarize = createSummarizer({ get model() { return active.compactor; }, stream: models, onUsage });
 		const compress: Compressor = (input, signal) => (input.images.length > 0 ? withImages(input, signal) : summarize(input, signal));
 		const memory = await openMemory(new SqliteStore(db, read), compress, {
 			warn: (warning) => console.warn(`[optchat] ${warning}`),
@@ -271,12 +294,42 @@ export class Agent {
 			// lands mid-backlog would otherwise sit behind the summary builds, typing for minutes.
 			await waitForMemory(memory, { timeoutMs: opts.readyTimeoutMs ?? 300_000, log: console.log });
 
-			return new Agent(harness, root, storage, memory, detach, opts);
+			return new Agent(harness, root, storage, memory, detach, models, active, opts);
 		} catch (error) {
 			await harness?.close(ctx).catch(() => {});
 			await memory.close().catch(() => {});
 			throw error;
 		}
+	}
+
+	/**
+	 * Re-check the .private sentinel and, when it moved, flip the model pair. The handler runs
+	 * this before every turn. The swap is **drain-then-swap**: pending summary builds finish
+	 * under the old compactor (bounded by the settle window — a wedged old provider degrades to
+	 * a bounded wait) before the new era applies, so no pending message is ever summarized by
+	 * the other provider. A flip that cannot resolve (a variable unset, a model retired) fails
+	 * the turn with the boot-style reason and the old pair keeps serving.
+	 */
+	async applyModelPair(): Promise<void> {
+		const model = resolveModelSpec();
+		const compactorSpec = resolveCompactorSpec(model);
+		if (
+			model.provider === this.pair.model.provider &&
+			model.modelId === this.pair.model.modelId &&
+			compactorSpec.provider === this.pair.compactor.provider &&
+			compactorSpec.modelId === this.pair.compactor.modelId
+		) {
+			return;
+		}
+		const vars = privateMode() ? { model: "MODEL_PRIVATE", compactor: "COMPACTOR_PRIVATE" } : { model: "MODEL", compactor: "COMPACTOR_MODEL" };
+		const { compactor } = resolvePair(this.models, model, compactorSpec, vars);
+		// Drain what the old era still owes before the era changes (bounded — see the doc above).
+		await Promise.race([this.memory.settle().catch(() => {}), sleep(this.settleMs)]);
+		this.pair = { model, compactor: compactorSpec };
+		this.active.compactor = compactor;
+		// configure is its own committed change; runs are sequential and the next one has not started.
+		await this.root.configure({ model }, ctx);
+		console.log(`privacy flip: model ${model.provider}/${model.modelId}, compactor ${compactorSpec.provider}/${compactorSpec.modelId}`);
 	}
 
 	/**
