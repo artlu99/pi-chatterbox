@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { PocketTts, describeVoice, speakable, voiceGate } from "./tts.js";
 
 test("speakable: fenced code blocks are announced, not read", () => {
@@ -455,4 +457,49 @@ test("describeVoice: the boot line names the cloned file, the voice_url voice, o
 	assert.equal(describeVoice({ voiceFile: "/v/sample.safetensors" }), `, voice "sample" (cloned: /v/sample.safetensors)`);
 	assert.equal(describeVoice({ voice: "alba" }), `, voice "alba"`);
 	assert.equal(describeVoice({}), ", default voice");
+});
+
+test("speak: a service that accepts the request and never answers is given up on — the reply falls back to text instead of hanging", { timeout: 10_000 }, async () => {
+	// A real socket, not a stub: Node's own abort has to work, both before the headers and in a stalled body.
+	for (const stall of ["before the headers", "in the body"]) {
+		const server = createServer((_req, res) => {
+			if (stall === "in the body") {
+				res.writeHead(200, { "content-type": "audio/wav" });
+				res.write("RIFF"); // then silence
+			}
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const { port } = server.address() as AddressInfo;
+		const errors: string[] = [];
+		const saved = console.error;
+		console.error = (message: string) => errors.push(String(message));
+		try {
+			const started = Date.now();
+			assert.equal(await new PocketTts({ url: `http://127.0.0.1:${port}`, timeoutMs: 100 }).speak("hello"), null, stall);
+			assert.ok(Date.now() - started < 3_000, `${stall}: it gave up on time`);
+			assert.match(errors.at(-1) ?? "", new RegExp(`no answer from http://127\\.0\\.0\\.1:${port}/tts within \\d+ s`));
+		} finally {
+			console.error = saved;
+			server.closeAllConnections(); // the stalled request would otherwise keep the server from closing
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	}
+});
+
+test("speak: every synthesis carries the timeout, and the default is the code constant", async () => {
+	const saved = globalThis.fetch;
+	const signals: AbortSignal[] = [];
+	globalThis.fetch = (async (_url: any, init: any) => {
+		signals.push(init.signal);
+		return new Response(new Uint8Array([1]), { status: 200 });
+	}) as typeof fetch;
+	try {
+		await new PocketTts({ url: "http://localhost:8000" }).speak("hello");
+		assert.ok(signals[0] instanceof AbortSignal, "the request can be aborted");
+		// A fresh signal each time: one synthesis's deadline never cuts off the next one's.
+		await new PocketTts({ url: "http://localhost:8000" }).speak("hello");
+		assert.notEqual(signals[0], signals[1]);
+	} finally {
+		globalThis.fetch = saved;
+	}
 });

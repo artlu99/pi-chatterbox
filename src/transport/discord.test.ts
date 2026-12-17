@@ -455,3 +455,77 @@ test("fromEnv: reads the DISCORD_* variables and tidies the lists", () => {
 		process.env = saved;
 	}
 });
+
+/** A fake ffmpeg on the PATH for one test: `script` is its body. Returns what removes it. */
+function fakeFfmpeg(script: string): () => void {
+	const bin = mkdtempSync(join("/tmp/opencode", "ffmpeg-fake-"));
+	writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	return () => {
+		process.env.PATH = savedPath;
+		rmSync(bin, { recursive: true, force: true });
+	};
+}
+
+test("transport: without a working conversion the voice reply goes out as the WAV, a regular attachment", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nexit 1"); // as a ffmpeg without libopus
+	const errors: string[] = [];
+	const saved = console.error;
+	console.error = (message: string) => errors.push(String(message));
+	try {
+		const client = new FakeClient();
+		const h = harness({ client });
+		await h.start();
+		await h.transport.sendVoice("dm-1", { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" });
+		assert.equal(client.sendPayloads.length, 1);
+		assert.equal(client.sendPayloads[0]!.options.flags, undefined, "no voice-message flag");
+		assert.deepEqual(
+			(client.sendPayloads[0]!.options.files as Array<{ name: string }>).map((f) => f.name),
+			["reply.wav"],
+		);
+		assert.match(errors[0]!, /voice message not sent \(.*\); sending the WAV as a regular file instead/);
+		await h.transport.stop();
+	} finally {
+		console.error = saved;
+		undo();
+	}
+});
+
+test("transport: a voice message Discord refuses still goes out as a regular attachment; only a refused attachment is left to the text fallback", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf OGGDATA"); // the conversion works; the send is what fails
+	/** Refuses voice messages (Send Voice Messages is its own permission), and on request any attachment. */
+	class RefusingClient extends FakeClient {
+		refuseAttachments = false;
+		channel(id: string) {
+			const base = super.channel(id);
+			return {
+				...base,
+				send: async (options: { content?: string; flags?: unknown[]; files?: unknown }) => {
+					if (options.files && this.refuseAttachments) throw new Error("Missing Permissions");
+					if (options.flags?.length) throw new Error("50013: Missing Permissions");
+					await base.send(options);
+				},
+			};
+		}
+	}
+	try {
+		const client = new RefusingClient();
+		const h = harness({ client });
+		await h.start();
+		const wav = { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" };
+		await h.transport.sendVoice("dm-1", wav);
+		assert.equal(client.sendPayloads.length, 1, "the refused voice message is not what was posted");
+		assert.equal(client.sendPayloads[0]!.options.flags, undefined);
+		assert.deepEqual(
+			(client.sendPayloads[0]!.options.files as Array<{ name: string }>).map((f) => f.name),
+			["reply.wav"],
+			"the WAV went out as a regular attachment instead",
+		);
+		client.refuseAttachments = true;
+		await assert.rejects(h.transport.sendVoice("dm-1", wav), /Missing Permissions/); // deliverReply answers this with the text
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});

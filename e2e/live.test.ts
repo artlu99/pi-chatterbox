@@ -308,3 +308,31 @@ test("e2e: what arrived on Apron while the agent was down is answered in one tur
 		rmProfile(profile);
 	}
 });
+
+test("e2e: voice service down — a speakable reply arrives as text on every channel, and nothing hangs", { timeout: 120_000 }, async () => {
+	const profile = "e2e-voice-down";
+	rmProfile(profile);
+	const model = new FakeModelServer();
+	const discord = new FakeDiscord();
+	const apron = new FakeApron();
+	await Promise.all([model.start(), discord.start(), apron.start()]);
+	// A port nothing listens on: the bot believes voice is on, and must not hang waiting for it.
+	const bot = spawnBot({ profile, modelPort: model.port, discordPort: discord.port, apronPort: apron.port, ttsUrl: "http://127.0.0.1:9", extraEnv: { CHANNEL: "discord,apron" } });
+	try {
+		await bot.waitUp();
+		assert.match(bot.output, /voice replies: on → http:\/\/127\.0\.0\.1:9/);
+		model.chatReply = () => "This reply is plain spoken prose, and would be voiced if the voice service were up.";
+		discord.sendDm(OWNER_ID, longMessage("Speak to me"));
+		await until(() => discord.textMessages.length === 1 && apron.posts.length === 1, "the reply as text on both channels", 30_000, () => bot.output);
+		assert.equal(discord.voiceMessages.length, 0, "text on Discord, not a bubble");
+		assert.ok(apron.posts[0]!.body.text?.startsWith("This reply is plain"), "text on Apron, not an upload");
+		assert.equal(apron.uploads.length, 0);
+		assert.match(bot.output, /\[tts\] failed: fetch failed/);
+		const code = await bot.stop();
+		assert.equal(code, 0);
+	} finally {
+		await bot.stop().catch(() => {});
+		await Promise.all([model.close(), discord.close(), apron.close()]);
+		rmProfile(profile);
+	}
+});

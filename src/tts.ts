@@ -20,10 +20,20 @@ export interface PocketTtsOptions {
 	voiceFile?: string;
 	/** Replies whose speakable text exceeds this many chars are not voiced (text fallback). Unset: VOICE_BUDGET_CHARS. 0: no limit. */
 	maxChars?: number;
+	/** How long the service may take to answer one synthesis before the reply falls back to text. Unset: TTS_TIMEOUT_MS. */
+	timeoutMs?: number;
 }
 
 /** Voice budget: replies whose speakable text exceeds this arrive as text. 1350 ≈ 90 s of speech at the measured ~15 chars/s. */
 const VOICE_BUDGET_CHARS = 1350;
+/**
+ * How long one synthesis may take, headers and body together. A hung service is the one failure
+ * that would not surface on its own: without this, the reply never falls back to text, and every
+ * later reply on every channel waits behind it in the single delivery queue. The slowest synthesis
+ * plus delivery on record is 18.5 s for 57 s of audio (the live bot's log, 2026-12-17), so this is
+ * about three times a slow but working one.
+ */
+const TTS_TIMEOUT_MS = 60_000;
 
 /** An http(s) or hf:// URL — `voice_url` accepts these verbatim. */
 function isVoiceUrl(voice: string): boolean {
@@ -75,6 +85,7 @@ export class PocketTts {
 	readonly voice: string | undefined;
 	readonly voiceFile: string | undefined;
 	readonly maxChars: number;
+	readonly timeoutMs: number;
 	/** Told to the model each turn, so it writes answers that survive being read aloud. */
 	readonly context =
 		"Voice replies are on: this answer is delivered as a voice message, and text goes out only if audio fails. Prefer short, plain prose; avoid code blocks, tables and links unless the task needs them.";
@@ -84,6 +95,7 @@ export class PocketTts {
 		this.voice = options.voice || undefined;
 		this.voiceFile = options.voiceFile || undefined;
 		this.maxChars = options.maxChars ?? VOICE_BUDGET_CHARS;
+		this.timeoutMs = options.timeoutMs ?? TTS_TIMEOUT_MS;
 	}
 
 	/**
@@ -155,7 +167,7 @@ export class PocketTts {
 			form.append("voice_url", this.voice);
 		}
 		try {
-			const response = await fetch(`${this.url}/tts`, { method: "POST", body: form });
+			const response = await fetch(`${this.url}/tts`, { method: "POST", body: form, signal: AbortSignal.timeout(this.timeoutMs) });
 			if (!response.ok) {
 				console.error(`[tts] ${response.status} from ${this.url}/tts: ${(await response.text()).slice(0, 200)}`);
 				return null;
@@ -164,7 +176,8 @@ export class PocketTts {
 			if (data.length === 0) return null;
 			return { data, mimeType: "audio/wav", name: "reply.wav" };
 		} catch (error) {
-			console.error("[tts] failed:", error instanceof Error ? error.message : error);
+			if (error instanceof Error && error.name === "TimeoutError") console.error(`[tts] no answer from ${this.url}/tts within ${Math.round(this.timeoutMs / 1000)} s`);
+			else console.error("[tts] failed:", error instanceof Error ? error.message : error);
 			return null;
 		}
 	}

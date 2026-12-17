@@ -248,7 +248,9 @@ export class DiscordTransport implements Transport {
 	/**
 	 * Voice reply: the TTS service's WAV → OGG/Opus (ffmpeg) → a Discord voice message,
 	 * carrying duration and waveform metadata so the bubble renders its real shape.
-	 * Without ffmpeg the plain WAV is attached as a regular file instead (it plays, minus the bubble).
+	 * Without ffmpeg the plain WAV is attached as a regular file instead (it plays, minus the bubble) —
+	 * and so it is when Discord refuses the voice message itself; only if that attachment is refused
+	 * too does the reply fall back to text (deliverReply).
 	 */
 	async sendVoice(chatId: string, audio: VoiceAudio): Promise<void> {
 		this.consumeTyping(chatId); // voice-first replies never reach send()
@@ -272,7 +274,8 @@ export class DiscordTransport implements Transport {
 			});
 			return;
 		} catch (error) {
-			console.error("[discord] voice conversion failed, sending the WAV as a file:", error instanceof Error ? error.message : error);
+			// Either step: without ffmpeg the WAV is all there is, and a voice message Discord refuses still plays as a regular attachment.
+			console.error(`[discord] voice message not sent (${error instanceof Error ? error.message : error}); sending the WAV as a regular file instead`);
 		}
 		await channel.send({ files: [{ attachment: Buffer.from(audio.data), name: audio.name }] });
 	}
