@@ -154,8 +154,8 @@ export class DiscordTransport implements Transport {
 	private readonly client: Client;
 	private readonly typingIntervalMs: number;
 	private onMessage: ((msg: InboundMessage) => Promise<void>) | null = null;
-	/** Per chat: how many runs are in flight, and the timer that keeps the typing indicator on. */
-	private readonly typing = new Map<string, { waiting: number; timer: NodeJS.Timeout }>();
+	/** Per chat: how many runs are in flight, the timer that keeps the typing indicator on, and whether a run's end already spent the reply's decrement. */
+	private readonly typing = new Map<string, { waiting: number; timer: NodeJS.Timeout; answered: boolean }>();
 	private stopped = false;
 
 	constructor(options: DiscordOptions) {
@@ -227,7 +227,7 @@ export class DiscordTransport implements Transport {
 	}
 
 	async send(chatId: string, text: string): Promise<void> {
-		this.typingDone(chatId); // whether or not the send works, nothing is waiting on this run any more
+		this.consumeTyping(chatId); // endTyping normally spent this run's claim; error paths send without it
 		const channel = await this.client.channels.fetch(chatId);
 		// `isTextBased()` alone still admits group DMs, which have no `send` in discord.js's types.
 		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
@@ -240,7 +240,7 @@ export class DiscordTransport implements Transport {
 	 * Without ffmpeg the plain WAV is attached as a regular file instead (it plays, minus the bubble).
 	 */
 	async sendVoice(chatId: string, audio: VoiceAudio): Promise<void> {
-		this.typingDone(chatId); // voice-first replies never reach send(): the typing indicator ends here
+		this.consumeTyping(chatId); // voice-first replies never reach send()
 		const channel = await this.client.channels.fetch(chatId);
 		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
 		const duration = wavDuration(audio.data);
@@ -299,7 +299,7 @@ export class DiscordTransport implements Transport {
 		}
 		const tick = () => void channel.sendTyping().catch(() => {});
 		tick();
-		this.typing.set(chatId, { waiting: 1, timer: setInterval(tick, this.typingIntervalMs) });
+		this.typing.set(chatId, { waiting: 1, timer: setInterval(tick, this.typingIntervalMs), answered: false });
 	}
 
 	private typingDone(chatId: string): void {
@@ -309,5 +309,25 @@ export class DiscordTransport implements Transport {
 			clearInterval(state.timer);
 			this.typing.delete(chatId);
 		}
+	}
+
+	/**
+	 * The inference turn is over: typing stops before delivery work (voice synthesis), for
+	 * text and voice alike. The turn's claim is spent exactly once — the reply's own send
+	 * skips its decrement, so a second queued run keeps typing until its own turn ends.
+	 */
+	endTyping(chatId: string): void {
+		const state = this.typing.get(chatId);
+		if (state) state.answered = true;
+		this.typingDone(chatId);
+	}
+
+	private consumeTyping(chatId: string): void {
+		const state = this.typing.get(chatId);
+		if (state?.answered) {
+			state.answered = false;
+			return;
+		}
+		this.typingDone(chatId);
 	}
 }

@@ -33,6 +33,12 @@ export interface Transport {
 	 * must cope with that (the text reply is the source of truth, never the audio).
 	 */
 	sendVoice?(chatId: string, audio: VoiceAudio): Promise<void>;
+	/**
+	 * End this chat's "typing" indicator once the inference turn is over — before delivery
+	 * work continues (voice synthesis, chunked sends). Optional; the reply's own send is
+	 * still a fallback that ends it, so a transport without this stays correct.
+	 */
+	endTyping?(chatId: string): void;
 }
 
 /** An audio attachment for a voice reply. */

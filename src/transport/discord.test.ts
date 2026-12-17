@@ -198,6 +198,7 @@ function harness(extra: { client?: FakeClient; typingIntervalMs?: number; token?
 		transport.start(async (msg) => {
 			received.push(msg);
 			const text = await answer();
+			transport.endTyping?.(msg.chatId); // as index.ts's handler does when the turn ends
 			if (extra.viaVoice) await transport.sendVoice(msg.chatId, { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" }); // as deliverReply does on Discord
 			else await transport.send(msg.chatId, text);
 		});
@@ -262,7 +263,7 @@ test("transport: the typing indicator stays on while the agent works and stops w
 	await h.transport.stop();
 });
 
-test("transport: with two runs in one chat, typing stops only when the last reply is sent", async () => {
+test("transport: with two runs in one chat, typing stops only when the last turn ends", async () => {
 	const client = new FakeClient();
 	const h = harness({ client, typingIntervalMs: 5 });
 	const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -334,7 +335,7 @@ test("transport: sendVoice sends the voice bubble with duration and waveform met
 	}
 });
 
-test("transport: a voice reply ends the typing indicator too, although no text send() follows it", async () => {
+test("transport: a voice turn ends the typing indicator before the voice file is generated", async () => {
 	// Same fake ffmpeg as above: only the typing calls matter here, not the conversion.
 	const bin = mkdtempSync(join("/tmp/opencode", "ffmpeg-fake-"));
 	writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\ncat > /dev/null\nprintf OGGDATA\n", { mode: 0o755 });
@@ -353,9 +354,9 @@ test("transport: a voice reply ends the typing indicator too, although no text s
 		for (let i = 0; i < 200 && client.sendPayloads.length === 0; i++) await sleep(10); // until the voice bubble is out
 		await sleep(10);
 		assert.equal(client.sendPayloads.length, 1);
-		const atReply = client.typingCalls["dm-1"];
+		const afterTurn = client.typingCalls["dm-1"];
 		await sleep(60);
-		assert.equal(client.typingCalls["dm-1"], atReply, "no typing after the voice reply was sent");
+		assert.equal(client.typingCalls["dm-1"], afterTurn, "no typing after the turn ended, synthesis included");
 	} finally {
 		await h.transport.stop(); // on a failed assertion too: the typing timer would keep the test process alive
 		process.env.PATH = savedPath;

@@ -145,6 +145,7 @@ async function main(): Promise<void> {
 			// compactor before swapping, so no pending message is ever built by the other provider.
 			await agent.applyModelPair();
 			await agent.ask(msg.text, requestId);
+			transport.endTyping?.(msg.chatId); // the turn is over; voice synthesis and delivery run silent
 			console.log(`[${transport.name}/${msg.chatId}] replied in ${((Date.now() - started) / 1000).toFixed(1)} s`);
 			// The sweep delivers this answer (and anything else the journal owes), voice-first.
 			await forwarder.sweep();
