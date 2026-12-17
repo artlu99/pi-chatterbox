@@ -1,16 +1,14 @@
 import { spawn } from "node:child_process";
 
 /**
- * Convert a WAV to OGG/Opus with ffmpeg, through pipes: no temp files.
- * Discord voice messages are OGG/Opus, and PocketTTS produces WAV.
+ * Convert a WAV with ffmpeg, through pipes: no temp files. `output` selects the codec and container;
+ * `forWhat` completes the plain-words error when ffmpeg is missing.
  */
-export async function wavToOpusOgg(wav: Uint8Array): Promise<Uint8Array> {
+function encode(wav: Uint8Array, output: string[], forWhat: string): Promise<Uint8Array> {
 	return new Promise((resolve, reject) => {
-		const ffmpeg = spawn(
-			"ffmpeg",
-			["-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0", "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1"],
-			{ stdio: ["pipe", "pipe", "pipe"] },
-		);
+		const ffmpeg = spawn("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0", ...output, "pipe:1"], {
+			stdio: ["pipe", "pipe", "pipe"],
+		});
 		const chunks: Buffer[] = [];
 		let stderr = "";
 		let settled = false;
@@ -25,7 +23,7 @@ export async function wavToOpusOgg(wav: Uint8Array): Promise<Uint8Array> {
 		});
 		ffmpeg.on("error", (error) => {
 			const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
-			done(new Error(missing ? "ffmpeg is not installed; it is needed to turn WAV replies into voice messages" : String(error)));
+			done(new Error(missing ? `ffmpeg is not installed; it is needed to turn WAV replies into ${forWhat}` : String(error)));
 		});
 		ffmpeg.on("close", (code) => {
 			const ogg = Buffer.concat(chunks);
@@ -35,6 +33,16 @@ export async function wavToOpusOgg(wav: Uint8Array): Promise<Uint8Array> {
 		ffmpeg.stdin.end(Buffer.from(wav));
 	});
 }
+
+/** Discord voice messages are OGG/Opus, and PocketTTS produces WAV. */
+export const wavToOpusOgg = (wav: Uint8Array): Promise<Uint8Array> => encode(wav, ["-c:a", "libopus", "-b:a", "48k", "-f", "ogg"], "voice messages");
+
+/**
+ * Apron has no voice bubble: it plays an upload in whatever player the client has, so the reply is
+ * MP3 — the one codec every browser engine and native player takes (WebKit will not play Discord's
+ * OGG/Opus) — at about a fifth of the WAV.
+ */
+export const wavToMp3 = (wav: Uint8Array): Promise<Uint8Array> => encode(wav, ["-c:a", "libmp3lame", "-b:a", "64k", "-ar", "44100", "-f", "mp3"], "Apron audio replies");
 
 const ascii = (wav: Uint8Array, from: number, length: number): string =>
 	Array.from(wav.slice(from, from + length), (b) => String.fromCharCode(b)).join("");

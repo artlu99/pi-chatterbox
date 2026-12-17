@@ -1,0 +1,498 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { wavToMp3 } from "../audio.js";
+import type { InboundMessage, Transport, VoiceAudio } from "./types.js";
+
+/** The protocol's error codes the transport acts on (PROTOCOL.md §1.1). */
+const DENIED = -32001;
+const RETRY_AFTER = -32002;
+/** How long the server shows the agent typing after one `activity` frame; refreshed while a turn runs. */
+const TYPING_SECONDS = 8;
+const AGENT = "pi-chatterbox";
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);
+
+/** The piece of a WebSocket the transport uses; tests inject a fake. */
+export interface ApronSocket {
+	send(data: string): void;
+	close(): void;
+	/** `data` is the frame's text for "message", empty for the other two. */
+	on(event: "message" | "close" | "error", listener: (data: string) => void): void;
+}
+
+const openSocket = (url: string): ApronSocket => {
+	const ws = new WebSocket(url);
+	return {
+		send: (data) => void ws.send(data),
+		close: () => ws.close(),
+		on: (event, listener) => ws.addEventListener(event, ((e: { data?: unknown }) => listener(String(e.data ?? ""))) as EventListener),
+	};
+};
+
+/** A `message` notification's params, as far as the transport reads them. */
+export interface ApronMessage {
+	message_id?: string;
+	log_id?: string;
+	room_id?: string;
+	from?: { user_id: string; name?: string };
+	body?: { text?: string };
+	deleted?: boolean;
+}
+
+/** Who may talk, and where the agent lives. */
+export interface Allow {
+	/** The agent's own user_id: its own posts come back to it and must never be answered. */
+	me: string;
+	userIds: ReadonlySet<string>;
+	roomIds: readonly string[];
+	/** A replay of what arrived during a disconnect: there a later snapshot can be a message's first sighting, edited in the gap. */
+	replay?: boolean;
+}
+
+export type Verdict = { readonly ok: true; readonly message: InboundMessage } | { readonly ok: false; readonly reason: string };
+
+/** Decide whether a broadcast is for the agent, and shape it if so: a new message, in a room it lives in, from an allowed user. */
+export function classify(message: ApronMessage, allow: Allow): Verdict {
+	const from = message.from;
+	if (!from || !allow.me || from.user_id === allow.me) return { ok: false, reason: "own message" };
+	// The creation snapshot is the new message (`log_id == message_id`); a later one is an edit, a move or a deletion.
+	if (!message.message_id || message.deleted || (!allow.replay && message.log_id !== message.message_id)) return { ok: false, reason: "not a new message" };
+	if (!message.room_id || !allow.roomIds.includes(message.room_id)) return { ok: false, reason: "room not allowed" };
+	if (!allow.userIds.has(from.user_id)) return { ok: false, reason: "user not allowed" };
+	const text = (message.body?.text ?? "").trim();
+	if (!text) return { ok: false, reason: "empty" };
+	return {
+		ok: true,
+		message: {
+			chatId: message.room_id,
+			messageId: message.message_id, // the durable requestId: a replayed message is not run twice
+			userId: from.user_id,
+			username: from.name || from.user_id,
+			text,
+		},
+	};
+}
+
+/** An error reply to a request, as the transport sees it: the server's message, with its code and data attached. */
+interface ServerError extends Error {
+	code?: number;
+	data?: { retry_after?: number };
+}
+
+/** A failed sign-in in the words a person needs. */
+export function describe(error: unknown): Error {
+	if ((error as ServerError | undefined)?.code === DENIED) {
+		return new Error(
+			`Apron refused the token (${(error as Error).message}). Mint a fresh one on the server and start again: an aprond-tokens server rewrites tokens/<id> at each start, and an id in its revoke list is signed out for good.`,
+			{ cause: error },
+		);
+	}
+	return error instanceof Error ? error : new Error(String(error));
+}
+
+export interface ApronOptions {
+	/** The server's WebSocket address, `ws://` or `wss://` — for a server whose web page is http://HOST:PORT/, ws://HOST:PORT/ws. */
+	url?: string;
+	/** The account's token (the `token` sign-in scheme): the one line of its token file on the server. */
+	token?: string;
+	/**
+	 * Apron user ids allowed to talk to the agent. Required, and enforced: the agent can run shell
+	 * commands on this machine, so whoever can message it can use them.
+	 */
+	allowedUserIds: readonly string[];
+	/**
+	 * The rooms the agent lives in: it joins them at sign-in and answers every message in each. The
+	 * first is also where replies to messages from another channel are posted. Required.
+	 */
+	roomIds: readonly string[];
+	/** Injected by tests; defaults to Node's built-in WebSocket. */
+	socket?: (url: string) => ApronSocket;
+	/** Injected by tests; defaults to the global fetch (an audio reply is an HTTP PUT). */
+	fetch?: typeof fetch;
+	/** How often to refresh the "typing" indicator; 0 turns it off. Default 6s (one frame shows 8s). */
+	typingIntervalMs?: number;
+	/** How long to wait before reconnecting after the nth failed connection in a row. Default: 1s doubling to 30s. */
+	reconnectMs?: (attempt: number) => number;
+}
+
+interface AuthResult {
+	you?: { user_id?: string; name?: string };
+	/** A rotation: the latest token replaces any earlier one. */
+	token?: string;
+}
+interface PostResult {
+	message_id: string;
+	embeds?: Array<{ kind: string; write_url?: string }>;
+}
+interface HistoryResult {
+	messages?: ApronMessage[];
+	last_log_id?: string;
+	more?: boolean;
+}
+
+/**
+ * Apron (apron.chat): a self-hosted chat server spoken to over one WebSocket, with JSON frames in the
+ * shape of JSON-RPC. The agent signs in with a token, joins its rooms, and receives every message
+ * posted in them — its own included, which it ignores.
+ *
+ * What the server expects of a client, and what it gives back (checked against apron-go/11):
+ * ping every `server.ping` seconds, or a connection that fell silent is closed; only joined rooms are
+ * delivered; request ids are random, because the server keeps each user's latest ones across
+ * connections and refuses a reused id that names another operation; a lost connection is recovered
+ * with `history` from the last log position seen; `retry_after` means wait, then send the same
+ * request again. Roles are never consulted: on an aprond-tokens server the owner's own account
+ * carries the bot role too. The allowlist is the gate.
+ */
+export class ApronTransport implements Transport {
+	readonly name = "apron";
+	/** Told to the model each turn, since it shapes how answers should be written. */
+	readonly context =
+		"Channel: Apron (a self-hosted chat app). Replies render Markdown, and a single line break renders as one. No length limit, so a reply stays one message; keep it as short as the task allows.";
+	readonly mirrorChatId: string | undefined;
+
+	private readonly url: string;
+	private token: string | undefined;
+	private readonly allowedUserIds: ReadonlySet<string>;
+	private readonly roomIds: readonly string[];
+	private readonly connectSocket: (url: string) => ApronSocket;
+	private readonly fetcher: typeof fetch;
+	private readonly typingIntervalMs: number;
+	private readonly reconnectMs: (attempt: number) => number;
+
+	private onMessage: ((msg: InboundMessage) => Promise<void>) | null = null;
+	private onEnd: (() => void) | null = null;
+	private socket: ApronSocket | null = null;
+	/** Requests sent and not yet answered, by id; a closed connection rejects them all. */
+	private readonly pending = new Map<string, { resolve: (result: unknown) => void; reject: (error: Error) => void }>();
+	/** The sign-in of the connection being opened; null once it settled (and throughout a background reconnect). */
+	private ready: ReturnType<typeof Promise.withResolvers<void>> | null = null;
+	private me = "";
+	private signedIn = false;
+	private everConnected = false;
+	private stopped = false;
+	private denied = false;
+	private attempts = 0;
+	private retryAfterMs = 0;
+	/** The last log position seen on a live connection: a reconnect pages `history` forward from here. */
+	private lastLogId = 0;
+	private pingTimer: ReturnType<typeof setInterval> | undefined;
+	private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Per room: how many turns are in flight and the timer that keeps the typing indicator on. */
+	private readonly typing = new Map<string, { waiting: number; timer: ReturnType<typeof setInterval> }>();
+
+	constructor(options: ApronOptions) {
+		this.url = options.url?.trim() ?? "";
+		let protocol: string | undefined;
+		try {
+			protocol = new URL(this.url).protocol;
+		} catch {}
+		if (protocol !== "ws:" && protocol !== "wss:") {
+			throw new Error(
+				`ApronTransport: APRON_URL must be the server's WebSocket address, ws:// or wss:// — for a server whose web page is http://HOST:PORT/ it is ws://HOST:PORT/ws (got ${JSON.stringify(this.url)})`,
+			);
+		}
+		this.token = options.token?.trim() || undefined;
+		if (!this.token) {
+			throw new Error("ApronTransport: APRON_TOKEN is not set. It is the one line of the bot's token file on the server (tokens/<id>); APRON_TOKEN_FILE can name that file instead.");
+		}
+		this.allowedUserIds = new Set(options.allowedUserIds.map((id) => id.trim()).filter(Boolean));
+		if (this.allowedUserIds.size === 0) {
+			throw new Error(
+				"ApronTransport: APRON_ALLOWED_USER_IDS is empty. The agent can run shell commands on this machine, so only the Apron user ids listed there may talk to it. " +
+					"Yours is your account's user_id on the server (on an aprond-tokens server: its entry in [tokens] id).",
+			);
+		}
+		this.roomIds = idList(options.roomIds.join(" "));
+		this.mirrorChatId = this.roomIds[0];
+		if (this.roomIds.length === 0) {
+			throw new Error(
+				"ApronTransport: APRON_ROOM_IDS is empty. Name the rooms the agent lives in: it answers every message in each, and the first is where replies to messages from another channel are posted.",
+			);
+		}
+		this.connectSocket = options.socket ?? openSocket;
+		this.fetcher = options.fetch ?? fetch;
+		this.typingIntervalMs = options.typingIntervalMs ?? (TYPING_SECONDS - 2) * 1000;
+		this.reconnectMs = options.reconnectMs ?? ((attempt) => Math.min(30_000, 1000 * 2 ** (attempt - 1)));
+	}
+
+	/**
+	 * Voice replies are on when `POCKET_TTS_URL` is set (see tts.ts); this reads the rest. The token
+	 * comes from APRON_TOKEN, or from the file APRON_TOKEN_FILE names — the server rewrites that file
+	 * at each of its starts, so naming it survives a re-mint.
+	 */
+	static fromEnv(): ApronTransport {
+		const file = process.env.APRON_TOKEN_FILE?.trim();
+		let token = process.env.APRON_TOKEN?.trim();
+		if (!token && file) {
+			try {
+				token = readFileSync(file, "utf8").trim();
+			} catch (error) {
+				throw new Error(`ApronTransport: cannot read APRON_TOKEN_FILE ${file}: ${error instanceof Error ? error.message : error}`);
+			}
+		}
+		return new ApronTransport({
+			url: process.env.APRON_URL,
+			token,
+			allowedUserIds: idList(process.env.APRON_ALLOWED_USER_IDS),
+			roomIds: idList(process.env.APRON_ROOM_IDS),
+		});
+	}
+
+	/** Connect and sign in. Resolves once the rooms are joined; rejects when this attempt fails. */
+	async start(onMessage: (msg: InboundMessage) => Promise<void>, onEnd?: () => void): Promise<void> {
+		this.onMessage = onMessage;
+		this.onEnd = onEnd ?? null;
+		await this.open();
+	}
+
+	async send(chatId: string, text: string): Promise<void> {
+		await this.request("message", { room_id: chatId, body: { text, format: "markdown" } });
+	}
+
+	/**
+	 * Voice reply. Apron has no voice bubble: the reply is an upload embed that the client plays with
+	 * its own player (the server describes it as `og.audio`). The post returns a one-time write URL,
+	 * and the bytes go there by PUT. MP3 rather than Discord's OGG/Opus, which WebKit will not play;
+	 * without an MP3 encoder the WAV goes up as it is.
+	 */
+	async sendVoice(chatId: string, audio: VoiceAudio): Promise<void> {
+		let bytes = audio.data;
+		let type = audio.mimeType;
+		let name = audio.name;
+		try {
+			bytes = await wavToMp3(audio.data);
+			type = "audio/mpeg";
+			name = "reply.mp3";
+		} catch (error) {
+			console.error("[apron] MP3 encoding failed, uploading the WAV as it is:", error instanceof Error ? error.message : error);
+		}
+		const posted = await this.request<PostResult>("message", { room_id: chatId, body: { embeds: [{ kind: "upload", title: name }] } });
+		const writeUrl = posted.embeds?.[0]?.write_url;
+		if (!writeUrl) throw new Error("Apron took the message but returned no upload URL for its audio");
+		const response = await this.fetcher(writeUrl, { method: "PUT", headers: { "Content-Type": type }, body: Buffer.from(bytes) });
+		if (response.ok) return;
+		// The server keeps the post without its embed: an empty bubble helps nobody.
+		await this.request("message", { message_id: posted.message_id, room_id: chatId, deleted: true }).catch(() => {});
+		throw new Error(`Apron refused the audio upload: HTTP ${response.status} ${(await response.text()).slice(0, 200)}`);
+	}
+
+	/** The inference turn is over: typing stops before delivery work (the voice upload), as on Discord. */
+	endTyping(chatId: string): void {
+		const state = this.typing.get(chatId);
+		if (!state || --state.waiting > 0) return;
+		clearInterval(state.timer);
+		this.typing.delete(chatId);
+		void this.notify("activity", { room_id: chatId, typing: 0 });
+	}
+
+	async stop(): Promise<void> {
+		this.stopped = true;
+		clearTimeout(this.reconnectTimer);
+		clearInterval(this.pingTimer);
+		for (const chatId of [...this.typing.keys()]) this.endTyping(chatId); // one last "typing: 0" while the socket is open
+		this.ready?.reject(new Error("Apron transport stopped"));
+		this.ready = null;
+		const socket = this.socket;
+		this.socket = null; // first, so its "close" event knows it is not a loss
+		socket?.close();
+		this.failPending();
+	}
+
+	/** Open a connection and sign in; the returned promise settles with the sign-in. */
+	private open(): Promise<void> {
+		const ready = Promise.withResolvers<void>();
+		this.ready = ready;
+		this.signedIn = false;
+		let socket: ApronSocket;
+		try {
+			socket = this.connectSocket(this.url);
+		} catch (error) {
+			ready.reject(error instanceof Error ? error : new Error(String(error)));
+			return ready.promise;
+		}
+		this.socket = socket;
+		socket.on("message", (data) => void this.receive(data));
+		socket.on("error", () => {}); // a failed connection follows with "close"
+		socket.on("close", () => this.closed(socket));
+		return ready.promise;
+	}
+
+	private receive(data: string): void {
+		let frame: { id?: string; method?: string; params?: unknown; result?: unknown; error?: { code: number; message: string; data?: { retry_after?: number } } };
+		try {
+			frame = JSON.parse(data);
+		} catch {
+			return;
+		}
+		if (!frame || typeof frame !== "object") return;
+		if (frame.id !== undefined) {
+			const waiter = this.pending.get(frame.id);
+			if (waiter) {
+				this.pending.delete(frame.id);
+				if (frame.error) waiter.reject(Object.assign(new Error(frame.error.message), { code: frame.error.code, data: frame.error.data }));
+				else waiter.resolve(frame.result ?? {});
+			}
+		}
+		if (frame.method === "server") void this.greeted(frame.params as { auth?: string[]; title?: string; ping?: number });
+		else if (frame.method === "message") this.deliver(frame.params as ApronMessage, false);
+		else if (frame.error && frame.id === undefined) {
+			// Not a reply: the server refusing the connection itself, such as at capacity. It may close after one.
+			if (frame.error.data?.retry_after) this.retryAfterMs = frame.error.data.retry_after * 1000;
+			console.warn(`[apron] server error: ${frame.error.message}`);
+			this.socket?.close();
+		}
+	}
+
+	private async greeted(server: { auth?: string[]; title?: string; ping?: number }): Promise<void> {
+		clearInterval(this.pingTimer);
+		if (server.ping) {
+			this.pingTimer = setInterval(() => this.notify("ping"), server.ping * 1000);
+			this.pingTimer.unref();
+		}
+		if (this.signedIn) return; // the server may greet again on a connection; sign-in runs once
+		this.signedIn = true;
+		if (!server.auth?.includes("token")) {
+			return this.refuse(new Error(`the Apron server at ${this.url} takes no token sign-in (it offers: ${server.auth?.join(", ") || "nothing"})`));
+		}
+		const reconnecting = this.everConnected;
+		try {
+			const result = await this.request<AuthResult>("auth", { scheme: "token", token: this.token, agent: AGENT });
+			if (result.token) this.token = result.token;
+			this.me = result.you?.user_id ?? "";
+			this.attempts = 0;
+			console.log(`apron: signed in as ${result.you?.name || this.me} (${this.me})${server.title ? ` on "${server.title}"` : ""}${reconnecting ? " — reconnected" : ""}`);
+			await this.joinRooms();
+			this.everConnected = true;
+			this.ready?.resolve();
+			this.ready = null;
+			if (reconnecting) await this.catchUp().catch((error) => console.error("[apron] could not catch up on what arrived while disconnected:", error instanceof Error ? error.message : error));
+		} catch (error) {
+			this.refuse(error);
+		}
+	}
+
+	/** Join the configured rooms: only joined rooms are delivered, and one failed join must not stop the others. */
+	private async joinRooms(): Promise<void> {
+		const results = await Promise.allSettled(this.roomIds.map((room) => this.request("room_join", { room_id: room })));
+		for (const [i, result] of results.entries()) {
+			if (result.status === "rejected") console.error(`[apron] could not join room ${this.roomIds[i]}: ${result.reason.message}`);
+		}
+		console.log(`apron: answering every message in ${this.roomIds.length} room${this.roomIds.length === 1 ? "" : "s"}: ${this.roomIds.join(", ")}`);
+	}
+
+	/**
+	 * What arrived while the connection was down: page forward from the last log position seen, over
+	 * every joined room as one log (§4.3). `after` is inclusive, so start one past it. A page can hold
+	 * several snapshots of one message (its creation and a later edit): only the latest is delivered.
+	 * A message that was already answered costs nothing: its request id is the durable one.
+	 */
+	private async catchUp(): Promise<void> {
+		let after = String(this.lastLogId + 1);
+		for (;;) {
+			const page = await this.request<HistoryResult>("history", { after, limit: 1000 });
+			const latest = new Map<string, ApronMessage>();
+			for (const message of page.messages ?? []) if (message.message_id) latest.set(message.message_id, message);
+			for (const message of latest.values()) this.deliver(message, true);
+			if (!page.more || page.last_log_id === undefined) return;
+			after = String(Number(page.last_log_id) + 1);
+		}
+	}
+
+	private deliver(message: ApronMessage, replay: boolean): void {
+		if (!message) return;
+		this.lastLogId = Math.max(this.lastLogId, Number(message.log_id) || 0);
+		if (this.stopped || !this.onMessage) return;
+		const verdict = classify(message, { me: this.me, userIds: this.allowedUserIds, roomIds: this.roomIds, replay });
+		if (!verdict.ok) {
+			if (verdict.reason === "user not allowed") console.warn(`[apron] ignored ${message.from?.user_id} in ${message.room_id}: not in APRON_ALLOWED_USER_IDS`);
+			return;
+		}
+		const { chatId } = verdict.message;
+		this.typingWhileWaiting(chatId);
+		void this.onMessage(verdict.message).catch((error) => {
+			this.endTyping(chatId); // send() never came
+			console.error("[apron] handler failed:", error);
+		});
+	}
+
+	private closed(socket: ApronSocket): void {
+		if (this.socket !== socket) return; // stopped, or an old connection closing after a new one opened
+		const ready = this.ready;
+		this.ready = null;
+		this.socket = null;
+		clearInterval(this.pingTimer);
+		for (const chatId of [...this.typing.keys()]) this.endTyping(chatId);
+		this.failPending();
+		ready?.reject(new Error(`could not connect to the Apron server at ${this.url}`));
+		if (this.stopped) return;
+		if (this.denied) {
+			// After `denied` a client does not reconnect: it waits for a person to act. At the first sign-in the start's rejection says so.
+			if (this.everConnected) {
+				console.error("[apron] the server refused the token; not reconnecting — mint a fresh one and restart");
+				this.onEnd?.();
+			}
+			return;
+		}
+		const delay = this.retryAfterMs || this.reconnectMs(++this.attempts);
+		this.retryAfterMs = 0;
+		console.warn(`[apron] connection lost; reconnecting in ${Math.round(delay / 1000)} s`);
+		this.reconnectTimer = setTimeout(() => void this.open().catch(() => {}), delay);
+	}
+
+	/** Fail the sign-in being opened and close the connection; a refused token also ends reconnecting. */
+	private refuse(error: unknown): void {
+		if ((error as ServerError | undefined)?.code === DENIED) this.denied = true; // the server's own error: describe() re-words it
+		this.ready?.reject(describe(error));
+		this.ready = null;
+		this.socket?.close();
+	}
+
+	private failPending(): void {
+		for (const waiter of this.pending.values()) waiter.reject(new Error("Apron connection closed"));
+		this.pending.clear();
+	}
+
+	/** A notification. `ping` goes out as exactly `{"method":"ping"}`, as the protocol asks. */
+	private notify(method: string, params?: unknown): void {
+		this.socket?.send(JSON.stringify({ method, ...(params === undefined ? {} : { params }) }));
+	}
+
+	private call<T>(method: string, params: unknown, id: string): Promise<T> {
+		const socket = this.socket;
+		if (!socket) return Promise.reject(new Error("Apron is not connected"));
+		return new Promise((resolve, reject) => {
+			this.pending.set(id, { resolve: (result) => resolve(result as T), reject });
+			socket.send(JSON.stringify({ method, id, params }));
+		});
+	}
+
+	/** A request that waits out a rate limit: the same id, method and params go out again after `retry_after`. */
+	private async request<T = Record<string, never>>(method: string, params: unknown): Promise<T> {
+		// Random, one per operation: the server keeps each user's latest ids across connections and refuses a reused one.
+		const id = randomUUID();
+		for (;;) {
+			try {
+				return await this.call<T>(method, params, id);
+			} catch (error) {
+				const retry = (error as ServerError).data?.retry_after;
+				if ((error as ServerError).code !== RETRY_AFTER || !retry) throw error;
+				console.warn(`[apron] rate limited on ${method}; retrying in ${retry} s`);
+				await sleep(retry * 1000);
+			}
+		}
+	}
+
+	private typingWhileWaiting(chatId: string): void {
+		if (this.typingIntervalMs <= 0) return;
+		const state = this.typing.get(chatId);
+		if (state) {
+			state.waiting++;
+			return;
+		}
+		const tick = () => this.notify("activity", { room_id: chatId, typing: TYPING_SECONDS });
+		tick();
+		const timer = setInterval(tick, this.typingIntervalMs);
+		timer.unref();
+		this.typing.set(chatId, { waiting: 1, timer });
+	}
+}

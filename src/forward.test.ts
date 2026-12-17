@@ -19,11 +19,12 @@ function seed(dir: string, lastDelivered = 0): string {
 	return cursorFile;
 }
 
-function fakeTransport(options: { failSend?: boolean } = {}) {
+function fakeTransport(options: { failSend?: boolean; name?: string; mirrorChatId?: string } = {}) {
 	const sent: Array<{ kind: "text" | "voice"; chatId: string; text?: string; name?: string }> = [];
 	const transport: Transport = {
-		name: "discord",
+		name: options.name ?? "discord",
 		context: "",
+		mirrorChatId: options.mirrorChatId,
 		send: async (chatId, text) => {
 			if (options.failSend) throw new Error("transport down");
 			sent.push({ kind: "text", chatId, text });
@@ -61,7 +62,7 @@ test("sweep: delivers owed answers voice-first, in order, and persists the curso
 	const forwarder = await Forwarder.open({
 		inputsSince: journal(inputs),
 		entryText: async (id) => `answer-${id}`,
-		transport,
+		transports: [transport],
 		tts,
 		cursorFile,
 	});
@@ -89,7 +90,7 @@ test("sweep: an unanswered input notifies the chat as text — a string detail r
 				{ id: 3, requestId: "discord:55:2", status: "unanswered", reason: "model_error", detail: "the Venice ledger is empty — fund it with USDC on Base" },
 			]),
 			entryText: async () => "never",
-			transport,
+			transports: [transport],
 			cursorFile: seed(dir),
 		});
 		await forwarder.sweep();
@@ -129,7 +130,7 @@ test("sweep: a permanently failing send is given up on after five sweeps, unbloc
 		const forwarder = await Forwarder.open({
 			inputsSince: journal(inputs),
 			entryText: async (id) => `answer-${id}`,
-			transport,
+			transports: [transport],
 			cursorFile: seed(dir),
 		});
 		for (let sweep = 0; sweep < 4; sweep++) await forwarder.sweep();
@@ -159,7 +160,7 @@ test("sweep: a reply for another transport is marked delivered, never replayed h
 		const forwarder = await Forwarder.open({
 			inputsSince: journal([{ id: 5, requestId: "cli:cli:1", status: "done", answerId: 9 }]),
 			entryText: async () => "old reply",
-			transport,
+			transports: [transport],
 			cursorFile,
 		});
 		await forwarder.sweep();
@@ -182,7 +183,7 @@ test("sweep: stops at the first non-terminal input — its answer, and every lat
 	const forwarder = await Forwarder.open({
 		inputsSince: journal(inputs),
 		entryText: async (id) => `answer-${id}`,
-		transport,
+		transports: [transport],
 		tts,
 		cursorFile: seed(dir),
 	});
@@ -212,7 +213,7 @@ test("sweep: a failed send stops the sweep and retries the same reply next time 
 		const forwarder = await Forwarder.open({
 			inputsSince: journal(inputs),
 			entryText: async (id) => `answer-${id}`,
-			transport,
+			transports: [transport],
 			cursorFile,
 		});
 		await forwarder.sweep();
@@ -223,7 +224,7 @@ test("sweep: a failed send stops the sweep and retries the same reply next time 
 		const forwarder2 = await Forwarder.open({
 			inputsSince: journal(inputs),
 			entryText: async (id) => `answer-${id}`,
-			transport: healthy.transport,
+			transports: [healthy.transport],
 			cursorFile,
 		});
 		await forwarder2.sweep();
@@ -245,7 +246,7 @@ test("open: first boot marks everything already settled delivered — no stale f
 	const forwarder = await Forwarder.open({
 		inputsSince: journal(inputs),
 		entryText: async () => "old",
-		transport,
+		transports: [transport],
 		tts,
 		cursorFile: join(dir, "c.json"),
 	});
@@ -265,7 +266,7 @@ test("open: a corrupt cursor file is an error, not a silent re-delivery of every
 		Forwarder.open({
 			inputsSince: journal([]),
 			entryText: async () => "",
-			transport: fakeTransport().transport,
+			transports: [fakeTransport().transport],
 			cursorFile,
 		}),
 		/unreadable/,
@@ -284,7 +285,7 @@ test("sweep: a pass re-checks the journal, so a reply that settles mid-pass is n
 			inputs.push({ id: 2, requestId: "discord:55:10", status: "done", answerId: 101 });
 			return `answer-${id}`;
 		},
-		transport,
+		transports: [transport],
 		tts,
 		cursorFile: seed(dir),
 	});
@@ -305,10 +306,97 @@ test("sweep: concurrent calls share one pass — a reply is never delivered twic
 			return [input].filter((i) => i.id > since);
 		},
 		entryText: async (id) => `answer-${id}`,
-		transport,
+		transports: [transport],
 		cursorFile: seed(dir),
 	});
 	await Promise.all([forwarder.sweep(), forwarder.sweep(), forwarder.sweep()]);
 	assert.equal(calls, 2); // the pass scans once, then re-checks once and finds nothing new
 	assert.equal(sent.length, 1);
+});
+
+test("sweep: every channel gets the reply — the origin in its own chat, each mirror in the chat it mirrors to", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "forward-"));
+	const discord = fakeTransport();
+	const apron = fakeTransport({ name: "apron", mirrorChatId: "general" });
+	// Asked on Discord: the reply goes back to that chat, and to Apron's mirror room.
+	await Forwarder.open({
+		inputsSince: journal([{ id: 1, requestId: "discord:55:9", status: "done", answerId: 100 }]),
+		entryText: async () => "the answer",
+		transports: [discord.transport, apron.transport],
+		cursorFile: seed(dir),
+	}).then((f) => f.sweep());
+	assert.deepEqual(discord.sent.map((s) => [s.kind, s.chatId, s.text]), [["text", "55", "the answer"]]);
+	assert.deepEqual(apron.sent.map((s) => [s.kind, s.chatId, s.text]), [["text", "general", "the answer"]]);
+	// Asked on Apron: back to that room. This Discord mirrors nowhere (no configured channel), so it gets nothing.
+	await Forwarder.open({
+		inputsSince: journal([{ id: 2, requestId: "apron:general:7", status: "done", answerId: 101 }]),
+		entryText: async (id) => `answer-${id}`,
+		transports: [discord.transport, apron.transport],
+		cursorFile: seed(dir, 1),
+	}).then((f) => f.sweep());
+	assert.equal(discord.sent.length, 1, "no channel to mirror to: nothing sent");
+	assert.deepEqual(apron.sent.at(-1), { kind: "text", chatId: "general", text: "answer-101" });
+});
+
+test("sweep: a failing mirror is logged and let go; a failing origin still stops the sweep for a retry", async () => {
+	const errors: string[] = [];
+	const saved = console.error;
+	console.error = (message: string) => errors.push(String(message));
+	try {
+		const dir = mkdtempSync(join(tmpdir(), "forward-"));
+		// Apron is down: Discord still gets its reply, and the cursor moves on (the mirror is not retried).
+		const discord = fakeTransport();
+		const apron = fakeTransport({ name: "apron", mirrorChatId: "general", failSend: true });
+		await Forwarder.open({
+			inputsSince: journal([{ id: 1, requestId: "discord:55:9", status: "done", answerId: 100 }]),
+			entryText: async () => "the answer",
+			transports: [discord.transport, apron.transport],
+			cursorFile: seed(dir),
+		}).then((f) => f.sweep());
+		assert.deepEqual(discord.sent.map((s) => s.text), ["the answer"]);
+		assert.match(errors[0]!, /not mirrored to "apron": transport down/);
+		assert.equal(JSON.parse(readFileSync(join(dir, "delivery-cursor.json"), "utf8")).lastDelivered, 1);
+		// Discord is down for an Apron-origin reply: a healthy mirror must not mask the origin's failure.
+		errors.length = 0;
+		await Forwarder.open({
+			inputsSince: journal([{ id: 2, requestId: "apron:general:7", status: "done", answerId: 101 }]),
+			entryText: async () => "the answer",
+			transports: [discord.transport, fakeTransport({ name: "apron", failSend: true }).transport],
+			cursorFile: seed(dir, 1),
+		}).then((f) => f.sweep());
+		assert.match(errors[0]!, /submission 2 failed to deliver \(1\/5\), retrying on the next sweep/);
+		assert.equal(JSON.parse(readFileSync(join(dir, "delivery-cursor.json"), "utf8")).lastDelivered, 1, "still owed, still retried");
+	} finally {
+		console.error = saved;
+	}
+});
+
+test("sweep: the voice is synthesized once and sent on every channel in parallel, not one after the other", { timeout: 5_000 }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "forward-"));
+	const discord = fakeTransport();
+	const apron = fakeTransport({ name: "apron", mirrorChatId: "general" });
+	// Each channel reports in and then waits: neither may finish before the other has started, or
+	// the test would hang — which is exactly what a serial send would do.
+	const bothStarted = Promise.withResolvers<void>();
+	let arrivals = 0;
+	for (const { transport } of [discord, apron]) {
+		const send = transport.sendVoice!;
+		transport.sendVoice = async (chatId, voice) => {
+			if (++arrivals === 2) bothStarted.resolve();
+			await bothStarted.promise;
+			await send(chatId, voice);
+		};
+	}
+	let syntheses = 0;
+	const counting = { speak: async (text: string) => (syntheses++, tts.speak(text)) } as unknown as PocketTts;
+	await Forwarder.open({
+		inputsSince: journal([{ id: 1, requestId: "discord:55:9", status: "done", answerId: 100 }]),
+		entryText: async () => "the answer",
+		transports: [discord.transport, apron.transport],
+		tts: counting,
+		cursorFile: seed(dir),
+	}).then((f) => f.sweep());
+	assert.equal(syntheses, 1, "one synthesis for both channels");
+	assert.deepEqual(discord.sent, [{ kind: "voice", chatId: "55", name: "reply.wav" }]);
+	assert.deepEqual(apron.sent, [{ kind: "voice", chatId: "general", name: "reply.wav" }]);
 });

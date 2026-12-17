@@ -2,7 +2,8 @@
  * The e2e harness: the real `src/index.ts` run as a child process, pointed by env at three
  * in-process fakes — a fake Z.ai (Anthropic Messages SSE on `ZAI_ANTHROPIC_BASE_URL`), a fake
  * Discord (REST and gateway WebSocket on one port, reached via `DISCORD_API_BASE`; the
- * gateway URL comes from the fake's `/gateway/bot` answer), and a fake PocketTTS.
+ * gateway URL comes from the fake's `/gateway/bot` answer), a fake Apron (the WebSocket at `/ws`
+ * and the upload write URL, on one port, reached via `APRON_URL`), and a fake PocketTTS.
  * Everything between them is the production stack: discord.js, the durable journal, the
  * memory pipeline, the delivery sweep.
  */
@@ -326,6 +327,91 @@ export class FakeDiscord {
 	}
 }
 
+export const APRON_BOT_ID = "juno-e2e";
+export const APRON_ROOM = "general";
+
+/**
+ * Fake Apron, bare essentials of protocol v11 on one port: the WebSocket at `/ws` (greeting, token
+ * sign-in, room_join, an empty history page, message posts) and the one-time write URL that a post
+ * with an `upload` embed returns. Records what the bot sends.
+ */
+export class FakeApron {
+	readonly server: Server;
+	readonly port!: number;
+	readonly posts: Array<{ roomId: string; body: { text?: string; embeds?: Array<{ kind: string; title?: string }> } }> = [];
+	readonly uploads: Array<{ contentType: string; bytes: Buffer }> = [];
+	/** Every `typing` value the bot sent, in order. */
+	readonly typing: number[] = [];
+	signIns = 0;
+	private readonly wss = new WebSocketServer({ noServer: true });
+	private socket: WebSocket | null = null;
+	private counter = 1_000;
+
+	constructor() {
+		this.server = createServer((req, res) => void this.handle(req, res));
+		this.server.on("upgrade", (req, socket, head) => this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req)));
+		this.wss.on("connection", (ws) => {
+			this.socket = ws;
+			ws.send(JSON.stringify({ method: "server", params: { apron: 11, auth: ["token"], capabilities: ["embed:upload", "activity", "history", "rooms"], ping: 30 } }));
+			ws.on("message", (data) => {
+				const frame = JSON.parse(String(data)) as {
+					id?: string;
+					method?: string;
+					params?: { room_id?: string; body?: { text?: string; embeds?: Array<{ kind: string }> }; typing?: number };
+				};
+				const reply = (result: unknown) => ws.send(JSON.stringify({ id: frame.id, result }));
+				if (frame.method === "auth") {
+					this.signIns++;
+					reply({ you: { user_id: APRON_BOT_ID, name: "Juno" } });
+				} else if (frame.method === "room_join") reply({});
+				else if (frame.method === "history") reply({ messages: [], more: false });
+				else if (frame.method === "activity") this.typing.push(frame.params!.typing!);
+				else if (frame.method === "message") {
+					const { room_id: roomId, body = {} } = frame.params ?? {};
+					const id = String(++this.counter);
+					this.posts.push({ roomId: roomId ?? APRON_ROOM, body });
+					const uploads = (body.embeds ?? []).filter((e) => e.kind === "upload");
+					reply({ message_id: id, embeds: uploads.map((e, i) => ({ embed_id: `${id}-${i}`, kind: e.kind, write_url: `http://127.0.0.1:${this.port}/write/${id}-${i}` })) });
+				}
+			});
+			ws.on("close", () => {
+				if (this.socket === ws) this.socket = null;
+			});
+		});
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		this.socket?.terminate();
+		this.socket = null;
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+
+	/** A message from `authorId` in the room, as the server broadcasts it to the bot. */
+	sendRoomMessage(authorId: string, text: string): void {
+		const id = String(++this.counter);
+		this.socket?.send(
+			JSON.stringify({ method: "message", params: { message_id: id, log_id: id, room_id: APRON_ROOM, from: { user_id: authorId, name: authorId }, body: { text } } }),
+		);
+	}
+
+	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		if (req.method === "PUT" && /^\/write\/[\w-]+$/.test(req.url ?? "")) {
+			this.uploads.push({ contentType: String(req.headers["content-type"]), bytes: await readBody(req) });
+			res.writeHead(201, { "content-type": "application/json" });
+			res.end(JSON.stringify({ url: `http://127.0.0.1:${this.port}/files/x` }));
+			return;
+		}
+		json(res, 404, { message: `e2e fake apron has no route for ${req.method} ${req.url}` });
+	}
+}
+
 /** Fake PocketTTS: POST /tts answered with a short WAV; the spoken text is recorded. */
 export class FakeTts {
 	readonly server: Server;
@@ -478,6 +564,8 @@ export interface BotOptions {
 	/** Fake Z.ai port; unset only when the scenario keeps the compactor away from the network. */
 	modelPort?: number;
 	discordPort: number;
+	/** Fake Apron port; unset runs without Apron. */
+	apronPort?: number;
 	/** Fake PocketTTS URL; unset or "" runs voice-off. */
 	ttsUrl?: string;
 	/** Extra env for the child, merged last — MODEL, COMPACTOR_MODEL, VENICE_*, … */
@@ -504,6 +592,10 @@ export function spawnBot(options: BotOptions): Bot {
 		DISCORD_ALLOWED_USER_IDS: OWNER_ID,
 		DISCORD_ALLOWED_CHANNEL_IDS: "", // DM mode: no privileged intent needed
 		DISCORD_API_BASE: `http://127.0.0.1:${options.discordPort}`,
+		APRON_URL: options.apronPort ? `ws://127.0.0.1:${options.apronPort}/ws` : "",
+		APRON_TOKEN: options.apronPort ? "e2e-apron-token" : "",
+		APRON_ALLOWED_USER_IDS: options.apronPort ? OWNER_ID : "",
+		APRON_ROOM_IDS: options.apronPort ? "general" : "",
 		POCKET_TTS_URL: options.ttsUrl ?? "",
 		TTS_VOICE: "",
 		TTS_VOICE_DIR: "",

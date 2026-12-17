@@ -150,6 +150,8 @@ export class DiscordTransport implements Transport {
 	/** Told to the model each turn, since it shapes how answers should be written. */
 	readonly context =
 		"Channel: Discord (a chat app). Replies render Markdown. A reply longer than 2000 characters is split into several messages, so keep each reply as short as the task allows.";
+	/** With channels configured, a reply to a message from another channel is posted in the first of them. */
+	readonly mirrorChatId: string | undefined;
 
 	private readonly token: string;
 	private readonly allow: Allow;
@@ -179,6 +181,7 @@ export class DiscordTransport implements Transport {
 		}
 		const channelIds = new Set((options.allowedChannelIds ?? []).map((id) => id.trim()).filter(Boolean));
 		this.allow = { botId: "", userIds, channelIds };
+		this.mirrorChatId = channelIds.values().next().value;
 
 		// Least privilege by default: DMs and @mentions carry their content without the
 		// privileged Message Content intent. Channel mode needs it — without the intent,

@@ -94,13 +94,20 @@ For the always-on setup, `deploy/pi-chatterbox@.service` runs it under systemd:
 it starts at boot, restarts after crashes, and waits out an in-flight reply
 before stopping. Multiple independent copies on one machine are supported —
 one systemd instance per checkout — but each must keep its own Discord
-channels and user list; two agents answering the same chat is loud and wrong.
+channels, Apron rooms and user lists; two agents answering the same chat is loud and wrong.
 
 ## How to talk to it
 
 - Give it channels (`DISCORD_ALLOWED_CHANNEL_IDS`) and it answers **every**
   message in those channels — mention it or not; threads included. DMs always
   work. Every other channel in the server is ignored.
+- **Apron, alongside Discord or instead of it.** The same agent answers in an
+  [Apron](https://apron.chat) room: `CHANNEL=apron`, or `CHANNEL=discord,apron`
+  for both at once. Set `APRON_URL`, the bot's `APRON_TOKEN` (or
+  `APRON_TOKEN_FILE`), your `APRON_ALLOWED_USER_IDS` and the `APRON_ROOM_IDS` it
+  lives in. With both channels **every reply goes to both** — back to the
+  channel it was asked on, and to the other one's first room or channel. A
+  voice reply is a voice bubble on Discord and an MP3 the Apron client plays.
 - The user allowlist is not a courtesy. The agent can run shell commands on the
   machine it lives on; whoever can message it can use the machine. Keep the
   list to yourself.
@@ -126,7 +133,8 @@ channels and user list; two agents answering the same chat is loud and wrong.
   history to a bot that was offline, and after a restart the bot deliberately
   shows *offline* until its memory has caught up — it would rather be honestly
   unavailable than reachable and slow. If you wrote during a restart and got
-  no answer, send it again.
+  no answer, send it again. Apron does replay what arrived while the
+  connection was down, but not what was sent while the bot itself was down.
 - **One memory shared by every chat.** Your DM and your channel are the same
   ongoing relationship, by design. Truly separate memories mean separate
   profiles (and processes).
@@ -134,8 +142,10 @@ channels and user list; two agents answering the same chat is loud and wrong.
 - **Plaintext at rest.** Chats live in a local SQLite file; anyone with the
   machine's disk can read them.
 - **Best verified against fakes.** The whole live path is tested end to end,
-  but against fake Discord/model/TTS servers; a long-lived real Discord
-  session and a real wallet purchase remain the least-exercised paths.
+  but against fake Discord/Apron/model/TTS servers. The Apron transport was
+  also exercised live against apron-go/11 (sign-in, posts, an MP3 voice upload,
+  catch-up after a drop); a long-lived real Discord session and a real wallet
+  purchase remain the least-exercised paths.
 
 ## Going deeper
 

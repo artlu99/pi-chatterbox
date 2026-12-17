@@ -1,6 +1,6 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
 import type { Transport } from "./transport/types.js";
-import { deliverReply } from "./deliver.js";
+import { deliverReply, voiceFor } from "./deliver.js";
 import type { PocketTts } from "./tts.js";
 
 /** How often the sweep looks for answers that settled with nobody waiting: resumed runs, admissions after a restart. */
@@ -33,7 +33,11 @@ export interface ForwarderOptions {
 	inputsSince: (since: number) => Promise<DeliveryInput[]>;
 	/** Journal text of one answer entry, rendered fresh per delivery attempt. */
 	entryText: (entryId: number) => Promise<string>;
-	transport: Transport;
+	/**
+	 * Every channel the agent answers on. Each delivers every reply: to its own chat when the message
+	 * came from there, else to the chat it mirrors to (`Transport.mirrorChatId`).
+	 */
+	transports: readonly Transport[];
 	tts?: PocketTts;
 	/** Holds the one durable number: the id of the last delivered submission. */
 	cursorFile: string;
@@ -53,6 +57,9 @@ export interface ForwarderOptions {
  * send and cursor write: one duplicate — the honest price of at-least-once. The handler
  * triggers the sweep right after its `ask()` (the normal path, immediate); answers that
  * settle with nobody waiting are caught by the interval.
+ *
+ * With several channels, every reply goes to each of them at once (see `everywhere`): the voice
+ * is synthesized once, and each transport then sends in parallel, encoding the audio its own way.
  */
 export class Forwarder {
 	private cursor = 0;
@@ -116,21 +123,26 @@ export class Forwarder {
 						stopped = true;
 						break;
 					}
-					const chatId = chatIdOf(input.requestId, this.opts.transport.name);
+					const origin = this.opts.transports.find((t) => chatIdOf(input.requestId, t.name) !== undefined);
+					const chatId = origin ? chatIdOf(input.requestId, origin.name) : undefined;
 					try {
-						if (!chatId) {
-							console.warn(`[delivery] submission ${input.id} names no chat on "${this.opts.transport.name}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`);
+						if (!origin || !chatId) {
+							console.warn(
+								`[delivery] submission ${input.id} names no chat on any of "${this.opts.transports.map((t) => t.name).join(", ")}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`,
+							);
 						} else if (input.status === "done") {
 							const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
-							await deliverReply(this.opts.transport, this.opts.tts, chatId, text);
+							// Synthesized once for every channel, then each sends in parallel: Discord and Apron encode the same WAV their own way at the same time.
+							const audio = this.opts.tts && this.opts.transports.some((t) => t.sendVoice) ? await voiceFor(this.opts.tts, text) : null;
+							await this.everywhere(origin, chatId, (transport, chat) => deliverReply(transport, chat, text, audio));
 						} else {
 							// The chat gets plain words: a string detail is the provider's own message and
 							// rides along; an object detail is raw provider JSON — logged, not bubbled.
 							if (typeof input.detail === "string" && input.detail) {
-								await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason} (${input.detail})`);
+								await this.everywhere(origin, chatId, (transport, chat) => transport.send(chat, `run ended without an answer: ${input.reason} (${input.detail})`));
 							} else {
 								if (input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
-								await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason}`);
+								await this.everywhere(origin, chatId, (transport, chat) => transport.send(chat, `run ended without an answer: ${input.reason}`));
 							}
 						}
 					} catch (error) {
@@ -158,6 +170,23 @@ export class Forwarder {
 			// The scan itself failed (database, disk): nothing was delivered; retry whole next sweep.
 			console.error("[delivery] sweep stopped early, retrying on the next sweep:", error instanceof Error ? error.message : error);
 		}
+	}
+
+	/**
+	 * Send one reply on every transport at once. The origin's outcome is the reply's — a failed send
+	 * there stops the sweep, which retries it — while a mirror's failure is logged and let go: the
+	 * cursor moves on with the origin, so a channel that is down misses that reply.
+	 */
+	private async everywhere(origin: Transport, chatId: string, send: (transport: Transport, chatId: string) => Promise<void>): Promise<void> {
+		const targets = this.opts.transports.map((transport) => ({ transport, chatId: transport === origin ? chatId : transport.mirrorChatId }));
+		const results = await Promise.allSettled(targets.map((t) => (t.chatId ? send(t.transport, t.chatId) : Promise.resolve())));
+		results.forEach((result, i) => {
+			if (result.status === "rejected" && targets[i]!.transport !== origin) {
+				console.error(`[delivery] not mirrored to "${targets[i]!.transport.name}": ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+			}
+		});
+		const own = results[targets.findIndex((t) => t.transport === origin)];
+		if (own?.status === "rejected") throw own.reason;
 	}
 
 	/** One immediate catch-up sweep, then one every SWEEP_MS. */

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MessageFlags } from "discord.js";
-import { OWNER_ID, STRANGER_ID, REPO_ROOT, FakeDiscord, FakeModelServer, FakeTts, rmProfile, spawnBot, until } from "./fakes.js";
+import { APRON_ROOM, OWNER_ID, STRANGER_ID, REPO_ROOT, FakeApron, FakeDiscord, FakeModelServer, FakeTts, rmProfile, spawnBot, until } from "./fakes.js";
 
 /** Every inbound message is summarized after the turn (over 512 bytes, the tree builds from it). */
 const longMessage = (topic: string) =>
@@ -181,6 +181,66 @@ test("e2e: an answer committed but undelivered ships from the journal on the nex
 	} finally {
 		await bot1.stop().catch(() => {});
 		await closeFakes({ model, discord });
+		rmProfile(profile);
+	}
+});
+
+test("e2e: two channels at once — a reply goes to Discord and Apron; a voice reply is Discord's OGG and Apron's MP3 of one synthesis", { timeout: 150_000 }, async () => {
+	const profile = "e2e-both";
+	rmProfile(profile);
+	const model = new FakeModelServer();
+	const discord = new FakeDiscord();
+	const apron = new FakeApron();
+	const tts = new FakeTts();
+	await Promise.all([model.start(), discord.start(), apron.start(), tts.start()]);
+	const bot = spawnBot({
+		profile,
+		modelPort: model.port,
+		discordPort: discord.port,
+		apronPort: apron.port,
+		ttsUrl: `http://127.0.0.1:${tts.port}`,
+		extraEnv: { CHANNEL: "discord,apron" },
+	});
+	try {
+		await bot.waitUp();
+		assert.match(bot.output, /on channels "discord, apron"/);
+		await until(() => discord.identifies >= 1 && apron.signIns >= 1, "both sign-ins");
+
+		// Asked on Discord, answered on both. A link keeps the reply text: the voice gate sends links only as text.
+		const bothReply = "Asked on Discord, answered everywhere: https://example.com/both";
+		model.chatReply = () => bothReply;
+		discord.sendDm(OWNER_ID, longMessage("Answer on both"));
+		await until(() => discord.textMessages.length === 1 && apron.posts.length === 1, "the reply on both channels");
+		assert.equal(discord.textMessages[0]!.content, bothReply);
+		assert.deepEqual(apron.posts[0], { roomId: APRON_ROOM, body: { text: bothReply, format: "markdown" } });
+
+		// Asked on Apron, answered there. This Discord runs in DM mode, so it has no channel to mirror to.
+		const apronReply = "Asked on Apron: https://example.com/apron";
+		model.chatReply = () => apronReply;
+		apron.sendRoomMessage(OWNER_ID, longMessage("Answer on Apron"));
+		await until(() => apron.posts.length === 2, "the reply on Apron");
+		assert.equal(apron.posts[1]!.body.text, apronReply);
+		assert.equal(discord.textMessages.length, 1, "nothing mirrored to a channel-less Discord");
+
+		// Spoken prose asked on Discord: one synthesis, Discord's OGG/Opus bubble and Apron's MP3 upload at the same time.
+		const spoken = "This reply is spoken on two channels at once.";
+		model.chatReply = () => spoken;
+		discord.sendDm(OWNER_ID, longMessage("Speak on both"));
+		await until(() => discord.voiceMessages.length === 1 && apron.uploads.length === 1, "the voice reply on both channels");
+		assert.equal(discord.voiceMessages[0]!.bytes.subarray(0, 4).toString(), "OggS");
+		assert.equal(apron.uploads[0]!.contentType, "audio/mpeg");
+		assert.ok(apron.uploads[0]!.bytes.subarray(0, 3).toString("latin1") === "ID3" || apron.uploads[0]!.bytes[0] === 0xff, "a real MP3 from ffmpeg");
+		assert.deepEqual(apron.posts[2], { roomId: APRON_ROOM, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } }); // the audio, and no transcript beside it
+		assert.deepEqual(tts.spoken, [spoken], "synthesized once for both");
+		assert.equal(discord.textMessages.length, 1, "no text duplicate on Discord either");
+		assert.deepEqual(apron.typing.filter((t) => t !== 0), [8], "typed while the Apron turn ran, and only then");
+		assert.equal(apron.typing.at(-1), 0);
+
+		const code = await bot.stop();
+		assert.equal(code, 0);
+	} finally {
+		await bot.stop().catch(() => {});
+		await Promise.all([model.close(), discord.close(), apron.close(), tts.close()]);
 		rmProfile(profile);
 	}
 });

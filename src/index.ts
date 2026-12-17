@@ -13,7 +13,8 @@ import { acquireProfileLock } from "./single-writer.js";
 // Node's own .env loader: real env wins, inline ` # comments` are comments, a missing file is fine.
 if (existsSync(".env")) process.loadEnvFile();
 
-const CHANNEL = (process.env.CHANNEL ?? "cli").toLowerCase();
+/** The channels this process serves: one name, or several as "discord,apron" — then every reply goes to each of them. */
+const CHANNELS = [...new Set((process.env.CHANNEL ?? "cli").toLowerCase().split(/[,\s]+/).filter(Boolean))];
 /** One profile per process: its own database, memory and instructions. One shared history by design. */
 const PROFILE = (process.env.OPTCHAT_PROFILE ?? "default").trim().replace(/[^\w.-]+/g, "-") || "default";
 /** Where SOUL.md, IDENTITY.md and ROLE.md live. Point it elsewhere for a different persona per profile. */
@@ -32,17 +33,24 @@ const READY_TIMEOUT_MS = 300_000;
 /** The `search` tool over original messages is core to a memory-first agent: always on. */
 const SEARCH = true;
 
-async function createTransport(): Promise<Transport> {
-	switch (CHANNEL) {
-		case "cli":
-			return new CliTransport();
-		case "discord":
-			// Loaded on demand: discord.js is a real dependency, but the CLI shouldn't pay to start it.
-			return (await import("./transport/discord.js")).DiscordTransport.fromEnv();
-		default:
-			console.error(`Unknown CHANNEL "${CHANNEL}" (cli | discord)`);
-			process.exit(1);
-	}
+/** One transport per named channel, built in parallel: a bad configuration on any fails before the database opens. */
+async function createTransports(): Promise<Transport[]> {
+	return Promise.all(
+		CHANNELS.map(async (channel) => {
+			switch (channel) {
+				case "cli":
+					return new CliTransport();
+				case "discord":
+					// Loaded on demand: discord.js is a real dependency, but the other channels shouldn't pay to start it.
+					return (await import("./transport/discord.js")).DiscordTransport.fromEnv();
+				case "apron":
+					return (await import("./transport/apron.js")).ApronTransport.fromEnv();
+				default:
+					console.error(`Unknown CHANNEL "${channel}" (cli | discord | apron; several at once: "discord,apron")`);
+					process.exit(1);
+			}
+		}),
+	);
 }
 
 async function main(): Promise<void> {
@@ -82,17 +90,18 @@ async function main(): Promise<void> {
 	}
 
 	// First, so a bad channel configuration fails before the profile database is opened.
-	const transport = await createTransport();
+	const transports = await createTransports();
 	// Voice replies are on only when POCKET_TTS_URL is set (a running `pocket-tts serve`) —
 	// and only on a channel that can actually deliver them: generating audio to throw away
 	// would waste the service, and telling the model voice is on when nothing plays would
 	// make it promise sound that never arrives.
 	const tts = PocketTts.fromEnv();
-	const voiceOn = tts !== undefined && transport.sendVoice !== undefined;
-	if (tts && transport.sendVoice) {
-		console.log(`voice replies: on → ${tts.url}${describeVoice(tts)}`);
+	const voiced = transports.filter((t) => t.sendVoice !== undefined);
+	const voiceOn = tts !== undefined && voiced.length > 0;
+	if (tts && voiced.length > 0) {
+		console.log(`voice replies: on → ${tts.url}${describeVoice(tts)}${transports.length > 1 ? ` (on ${voiced.map((t) => t.name).join(", ")})` : ""}`);
 	} else if (tts) {
-		console.log(`voice replies: POCKET_TTS_URL is set, but channel "${transport.name}" cannot deliver audio; voice off`);
+		console.log(`voice replies: POCKET_TTS_URL is set, but channel "${CHANNELS.join(", ")}" cannot deliver audio; voice off`);
 	}
 
 	// One writer per profile database (src/single-writer.ts): a second process commits the same
@@ -106,7 +115,7 @@ async function main(): Promise<void> {
 		model,
 		compactor,
 		instructions: process.env.SYSTEM_PROMPT, // optional; the persona files are the default
-		turnContext: [transport.context, tts && voiceOn ? tts.context : null].filter(Boolean).join(" "),
+		turnContext: [...transports.map((t) => t.context), tts && voiceOn ? tts.context : null].filter(Boolean).join(" "),
 		persona: new Persona(PERSONA_DIR),
 		settleMs: SETTLE_MS,
 		summaryJobs: SUMMARY_JOBS,
@@ -122,7 +131,7 @@ async function main(): Promise<void> {
 	const forwarder = await Forwarder.open({
 		inputsSince: (since) => agent.inputsSince(since),
 		entryText: (entryId) => agent.entryText(entryId),
-		transport,
+		transports,
 		tts,
 		cursorFile: path.join(process.cwd(), "data", "profiles", PROFILE, "delivery-cursor.json"),
 	});
@@ -130,16 +139,16 @@ async function main(): Promise<void> {
 	// A handler already running when shutdown begins finishes first, so an answer in flight is
 	// delivered (and a local command still prints) before the harness closes under it.
 	const inFlight = new Set<Promise<void>>();
-	const handleMessage = (msg: InboundMessage): Promise<void> => {
+	const handleMessage = (transport: Transport, msg: InboundMessage): Promise<void> => {
 		// Never rejects: a failure to reply is logged, not a fatal unhandled rejection.
-		const done: Promise<void> = handle(msg)
+		const done: Promise<void> = handle(transport, msg)
 			.catch((err) => console.error("[handler] failed:", err))
 			.finally(() => inFlight.delete(done));
 		inFlight.add(done);
 		return done;
 	};
 
-	async function handle(msg: InboundMessage): Promise<void> {
+	async function handle(transport: Transport, msg: InboundMessage): Promise<void> {
 		const requestId = `${transport.name}:${msg.chatId}:${msg.messageId}`; // durable idempotency key
 		if (transport.name === "cli" && msg.text === "/prompt") {
 			// Local only: the persona layers and the rest of the system prompt, in order.
@@ -165,6 +174,7 @@ async function main(): Promise<void> {
 			await forwarder.sweep();
 		} catch (err) {
 			console.error("[agent] failed:", err);
+			transport.endTyping?.(msg.chatId); // the turn is over for this channel too; its error send follows
 			// The bubble keeps a readable sentence; the full error — provider JSON and all — is in
 			// the log line above.
 			const message = err instanceof Error ? err.message : String(err);
@@ -177,7 +187,7 @@ async function main(): Promise<void> {
 		closing = true;
 		console.log(`\n${reason}: stopping transport, waiting for in-flight work…`);
 		await forwarder.stop(); // an in-flight sweep finishes first, while the transport can still send
-		await transport.stop();
+		await Promise.all(transports.map((t) => t.stop()));
 		await Promise.allSettled(inFlight);
 		await agent.close();
 		lock.release();
@@ -185,10 +195,12 @@ async function main(): Promise<void> {
 	};
 	live = shutdown; // from here on — the agent exists — signals run the graceful stop
 
-	await transport.start(handleMessage, () => void (closing ? undefined : shutdown("EOF")));
+	await Promise.all(transports.map((t) => t.start((msg) => handleMessage(t, msg), () => void (closing ? undefined : shutdown("EOF")))));
 	forwarder.start(); // catch-up sweep now, then one every 10 s for answers that settle with nobody waiting
 
-	console.log(`agent up — profile "${PROFILE}" on channel "${CHANNEL}"; data/profiles/${PROFILE}/agent.sqlite`);
+	console.log(
+		`agent up — profile "${PROFILE}" on channel${transports.length > 1 ? "s" : ""} "${transports.map((t) => t.name).join(", ")}"; data/profiles/${PROFILE}/agent.sqlite`,
+	);
 }
 
 main().catch((err) => {

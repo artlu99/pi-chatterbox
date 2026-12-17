@@ -14,10 +14,13 @@ so each new adapter is only the platform-specific remainder.
 - `src/transport/types.ts` is the whole seam, 44 lines: `name`, a `context` string for the
   model, `start(onMessage, onEnd)`, `send`, `stop`, optional `sendVoice`. That smallness is a
   feature; everything below should keep it small.
-- Discord is the only real adapter. Telegram and Slack are untested templates (dynamic imports,
-  length caps noted) and have **no access control at all**. Apron does not exist yet.
-- One process = one channel (`CHANNEL`) = one profile. Memory is not per chat; the model is
-  not told which platform a message came from, because there is only ever one.
+- Discord and Apron are real adapters. Telegram and Slack are untested templates (dynamic imports,
+  length caps noted) and have **no access control at all**.
+- Since 2026-12-17 a process can serve several channels (`CHANNEL="discord,apron"`) over one profile,
+  and every reply goes to each — decision B below, for delivery. Memory is not per chat and not per
+  channel; the model is told every channel's rendering rules, but still not which one a message came
+  from. Apron specifics (P7): audio is an MP3 `upload` embed, sent alone; P9's replay exists for a
+  dropped connection (`history` from the last log position seen), not across a bot restart.
 
 ## The decision that shapes everything else: four doors, or one agent with four doors
 

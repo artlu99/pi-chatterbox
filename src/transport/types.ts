@@ -16,13 +16,18 @@ export interface InboundMessage {
 }
 
 export interface Transport {
-	/** "cli" | "discord" | "telegram" | "slack" — prefixes the durable requestId. */
+	/** "cli" | "discord" | "apron" — prefixes the durable requestId. */
 	readonly name: string;
 	/**
 	 * What the model should know about this channel, told to it each turn: how replies render,
 	 * how long they may be. Optional; omitted, the model is told nothing about the channel.
 	 */
 	readonly context?: string;
+	/**
+	 * Where a reply goes when its message came from another transport: several channels can share one
+	 * agent, and every reply goes to each of them. Unset: only this transport's own messages are answered here.
+	 */
+	readonly mirrorChatId?: string;
 	/** Connect and start delivering inbound messages to the handler. `onEnd` fires when the transport's input ends for good. */
 	start(onMessage: (msg: InboundMessage) => Promise<void>, onEnd?: () => void): Promise<void>;
 	/** Push a message into a chat. Long answers may be called multiple times per run. */
