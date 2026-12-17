@@ -345,9 +345,12 @@ export class Agent {
 	 * Send one message and wait for the answer. `requestId` makes it durable and
 	 * idempotent: a redelivered message returns the original submission instead of
 	 * running twice. A message that arrives mid-run queues behind the current one.
+	 * `admitted` runs once the input is in the journal — the point after which durable
+	 * state elsewhere may move past it, such as a replay cursor (src/replay.ts).
 	 */
-	async ask(text: string, requestId: string): Promise<string> {
+	async ask(text: string, requestId: string, admitted?: () => void | Promise<void>): Promise<string> {
 		const submission = await this.root.submit({ type: "input", content: text, requestId }, ctx);
+		await admitted?.();
 		const settled = await submission.wait(ctx);
 		if (settled.status === "done" && settled.answer != null) {
 			const answer = await this.root.commit((tx) => tx.entry(AssistantEntry, settled.answer!), ctx);

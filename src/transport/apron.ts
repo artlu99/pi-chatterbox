@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { wavToMp3 } from "../audio.js";
+import { planReplay, REPLAY_WINDOW_MS } from "../replay.js";
 import type { InboundMessage, Transport, VoiceAudio } from "./types.js";
 
 /** The protocol's error codes the transport acts on (PROTOCOL.md §1.1). */
@@ -66,6 +67,7 @@ export function classify(message: ApronMessage, allow: Allow): Verdict {
 		message: {
 			chatId: message.room_id,
 			messageId: message.message_id, // the durable requestId: a replayed message is not run twice
+			position: message.log_id,
 			userId: from.user_id,
 			username: from.name || from.user_id,
 			text,
@@ -127,6 +129,9 @@ interface PostResult {
 interface HistoryResult {
 	messages?: ApronMessage[];
 	last_log_id?: string;
+	latest_log_id?: string;
+	/** The oldest position the server still keeps, or null when it keeps none (§4.3.3). */
+	history_log_id?: string | null;
 	more?: boolean;
 }
 
@@ -175,6 +180,8 @@ export class ApronTransport implements Transport {
 	private retryAfterMs = 0;
 	/** The last log position seen on a live connection: a reconnect pages `history` forward from here. */
 	private lastLogId = 0;
+	/** Message ids handed over live in this process, so a replay never hands them over twice. */
+	private readonly handedOver = new Set<string>();
 	private pingTimer: ReturnType<typeof setInterval> | undefined;
 	private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Per room: how many turns are in flight and the timer that keeps the typing indicator on. */
@@ -246,6 +253,8 @@ export class ApronTransport implements Transport {
 	}
 
 	async send(chatId: string, text: string): Promise<void> {
+		// The agent has a shell and this token is a file on its disk: it must never quote the credential into a room.
+		if (this.token) text = text.split(this.token).join("[redacted]");
 		await this.request("message", { room_id: chatId, body: { text, format: "markdown" } });
 	}
 
@@ -334,7 +343,7 @@ export class ApronTransport implements Transport {
 			}
 		}
 		if (frame.method === "server") void this.greeted(frame.params as { auth?: string[]; title?: string; ping?: number });
-		else if (frame.method === "message") this.deliver(frame.params as ApronMessage, false);
+		else if (frame.method === "message") this.deliver(frame.params as ApronMessage);
 		else if (frame.error && frame.id === undefined) {
 			// Not a reply: the server refusing the connection itself, such as at capacity. It may close after one.
 			if (frame.error.data?.retry_after) this.retryAfterMs = frame.error.data.retry_after * 1000;
@@ -381,35 +390,76 @@ export class ApronTransport implements Transport {
 	}
 
 	/**
-	 * What arrived while the connection was down: page forward from the last log position seen, over
-	 * every joined room as one log (§4.3). `after` is inclusive, so start one past it. A page can hold
-	 * several snapshots of one message (its creation and a later edit): only the latest is delivered.
-	 * A message that was already answered costs nothing: its request id is the durable one.
+	 * What arrived while the agent was away, for the core to answer in a few bounded turns
+	 * (src/replay.ts). `since` is the newest position it took in; undefined is a first boot, which
+	 * only takes a baseline: the channel's newest position, so nothing older is ever replayed.
+	 * Only the last REPLAY_WINDOW_MS is read — log ids are commit times in
+	 * epoch milliseconds, so a time bound is a log bound — and nothing handed over live is repeated.
 	 */
-	private async catchUp(): Promise<void> {
-		let after = String(this.lastLogId + 1);
-		for (;;) {
-			const page = await this.request<HistoryResult>("history", { after, limit: 1000 });
-			const latest = new Map<string, ApronMessage>();
-			for (const message of page.messages ?? []) if (message.message_id) latest.set(message.message_id, message);
-			for (const message of latest.values()) this.deliver(message, true);
-			if (!page.more || page.last_log_id === undefined) return;
-			after = String(Number(page.last_log_id) + 1);
-		}
+	async missed(since: string | undefined): Promise<{ messages: InboundMessage[]; position: string }> {
+		const now = Date.now();
+		const from = since === undefined ? now : Math.max(Number(since) + 1, now - REPLAY_WINDOW_MS);
+		const { messages, position, floor } = await this.collect(from);
+		// A server discards old history (§4.3.3). Say so when it no longer reaches back to the cursor,
+		// rather than answer as if nothing in between had gone missing.
+		if (since !== undefined && floor > Number(since)) console.warn(`[apron] the server keeps history only from ${floor}, past the replay position ${since}: what arrived in between cannot be read`);
+		return { messages, position };
 	}
 
-	private deliver(message: ApronMessage, replay: boolean): void {
+	/** A reconnect: the same, from the last position seen on the live connection. */
+	private async catchUp(): Promise<void> {
+		const { messages } = await this.collect(Math.max(this.lastLogId + 1, Date.now() - REPLAY_WINDOW_MS));
+		for (const turn of planReplay(messages)) this.handOver(turn);
+	}
+
+	/**
+	 * Everything after a log position, as one ascending log over every joined room (§4.3), keeping
+	 * each message's latest snapshot. `after` is inclusive, so callers start one past where they mean.
+	 */
+	private async collect(after: number): Promise<{ messages: InboundMessage[]; position: string; floor: number }> {
+		const latest = new Map<string, ApronMessage>();
+		let position = 0;
+		let floor = 0; // unknown until a page says
+		for (;;) {
+			const page = await this.request<HistoryResult>("history", { after: String(after), limit: 1000 });
+			for (const message of page.messages ?? []) if (message.message_id) latest.set(message.message_id, message);
+			// The channel's own positions only — never this process's clock, which may run ahead of the server's.
+			for (const message of page.messages ?? []) position = Math.max(position, Number(message.log_id) || 0);
+			position = Math.max(position, Number(page.latest_log_id) || 0, Number(page.last_log_id) || 0);
+			floor = Number(page.history_log_id) || 0;
+			if (!page.more || page.last_log_id === undefined) break;
+			after = Number(page.last_log_id) + 1;
+		}
+		this.lastLogId = Math.max(this.lastLogId, position);
+		const messages: InboundMessage[] = [];
+		if (this.stopped || !this.onMessage) return { messages, position: String(position), floor };
+		for (const message of latest.values()) {
+			if (this.handedOver.has(message.message_id!)) continue; // it arrived live while this boot was reading
+			const verdict = classify(message, { me: this.me, userIds: this.allowedUserIds, roomIds: this.roomIds, replay: true });
+			if (verdict.ok) messages.push(verdict.message);
+		}
+		return { messages, position: String(position), floor };
+	}
+
+	/** A message broadcast live: new messages only, never the agent's own posts. */
+	private deliver(message: ApronMessage): void {
 		if (!message) return;
 		this.lastLogId = Math.max(this.lastLogId, Number(message.log_id) || 0);
 		if (this.stopped || !this.onMessage) return;
-		const verdict = classify(message, { me: this.me, userIds: this.allowedUserIds, roomIds: this.roomIds, replay });
+		const verdict = classify(message, { me: this.me, userIds: this.allowedUserIds, roomIds: this.roomIds });
 		if (!verdict.ok) {
 			if (verdict.reason === "user not allowed") console.warn(`[apron] ignored ${message.from?.user_id} in ${message.room_id}: not in APRON_ALLOWED_USER_IDS`);
 			return;
 		}
-		const { chatId } = verdict.message;
+		this.handedOver.add(verdict.message.messageId);
+		this.handOver(verdict.message);
+	}
+
+	/** One message, or one folded turn of missed ones, to the agent: typing shows until its turn ends. */
+	private handOver(message: InboundMessage): void {
+		const { chatId } = message;
 		this.typingWhileWaiting(chatId);
-		void this.onMessage(verdict.message).catch((error) => {
+		void this.onMessage!(message).catch((error) => {
 			this.endTyping(chatId); // send() never came
 			console.error("[apron] handler failed:", error);
 		});

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MessageFlags } from "discord.js";
 import { APRON_ROOM, OWNER_ID, STRANGER_ID, REPO_ROOT, FakeApron, FakeDiscord, FakeModelServer, FakeTts, rmProfile, spawnBot, until } from "./fakes.js";
@@ -241,6 +241,70 @@ test("e2e: two channels at once — a reply goes to Discord and Apron; a voice r
 	} finally {
 		await bot.stop().catch(() => {});
 		await Promise.all([model.close(), discord.close(), apron.close(), tts.close()]);
+		rmProfile(profile);
+	}
+});
+
+test("e2e: what arrived on Apron while the agent was down is answered in one turn on the next boot — and never twice", { timeout: 150_000 }, async () => {
+	const profile = "e2e-replay";
+	rmProfile(profile);
+	const cursor = join(REPO_ROOT, "data", "profiles", profile, "apron-cursor.json");
+	const model = new FakeModelServer();
+	const apron = new FakeApron();
+	await Promise.all([model.start(), apron.start()]);
+	const spawn = () => spawnBot({ profile, modelPort: model.port, discordPort: 0, apronPort: apron.port, extraEnv: { CHANNEL: "apron" } });
+
+	// First boot: a baseline only. Nothing older than it is ever replayed.
+	const bot1 = spawn();
+	try {
+		await bot1.waitUp();
+		await until(() => existsSync(cursor), "the baseline cursor");
+		assert.equal(model.chatRequests.length, 0);
+		assert.equal((await bot1.stop()), 0);
+
+		// Three messages arrive while it is down: after the baseline, within the replay window.
+		const base = Date.now() + 5;
+		apron.history = [1, 2, 3].map((i) => ({
+			message_id: `m${i}`,
+			log_id: String(base + i),
+			room_id: APRON_ROOM,
+			from: { user_id: OWNER_ID, name: "owner" },
+			body: { text: `missed number ${i}` },
+		}));
+		apron.latestLogId = base + 10;
+
+		// The next boot folds them into one turn, and moves the cursor past them.
+		model.chatReply = () => "CAUGHT-UP";
+		const bot2 = spawn();
+		try {
+			await bot2.waitUp();
+			await until(() => apron.posts.length === 1, "the one reply", 30_000, () => bot2.output);
+			assert.match(bot2.output, /\[replay\] 3 message\(s\) arrived on apron while the agent was away — 1 turn\(s\)/);
+			assert.equal(model.chatRequests.length, 1, "one turn, not three");
+			assert.match(
+				JSON.stringify(model.chatRequests[0]!.messages),
+				/\(3 messages sent while you were away, oldest first\)[\s\S]*missed number 1[\s\S]*missed number 2[\s\S]*missed number 3/,
+			);
+			assert.deepEqual(apron.posts[0], { roomId: APRON_ROOM, body: { text: "CAUGHT-UP", format: "markdown" } });
+			assert.equal(JSON.parse(readFileSync(cursor, "utf8")).position, String(base + 10));
+			assert.equal(await bot2.stop(), 0);
+		} finally {
+			await bot2.stop().catch(() => {});
+		}
+
+		// A third boot replays nothing: the cursor is past them.
+		const bot3 = spawn();
+		try {
+			await bot3.waitUp();
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			assert.equal(apron.posts.length, 1, "nothing replayed twice");
+			assert.equal(model.chatRequests.length, 1);
+		} finally {
+			await bot3.stop().catch(() => {});
+		}
+	} finally {
+		await bot1.stop().catch(() => {});
+		await Promise.all([model.close(), apron.close()]);
 		rmProfile(profile);
 	}
 });

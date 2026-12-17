@@ -133,8 +133,10 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   history to a bot that was offline, and after a restart the bot deliberately
   shows *offline* until its memory has caught up — it would rather be honestly
   unavailable than reachable and slow. If you wrote during a restart and got
-  no answer, send it again. Apron does replay what arrived while the
-  connection was down, but not what was sent while the bot itself was down.
+  no answer, send it again. Apron is the exception: it keeps a log, so after
+  a restart the bot answers what was sent while it was down — but only the
+  last quarter-hour, at most the ten most recent messages, five to a turn —
+  so coming back costs it a turn or two and never a flood of stale answers.
 - **One memory shared by every chat.** Your DM and your channel are the same
   ongoing relationship, by design. Truly separate memories mean separate
   profiles (and processes).

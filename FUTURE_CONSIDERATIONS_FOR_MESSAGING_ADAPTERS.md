@@ -19,8 +19,9 @@ so each new adapter is only the platform-specific remainder.
 - Since 2026-12-17 a process can serve several channels (`CHANNEL="discord,apron"`) over one profile,
   and every reply goes to each — decision B below, for delivery. Memory is not per chat and not per
   channel; the model is told every channel's rendering rules, but still not which one a message came
-  from. Apron specifics (P7): audio is an MP3 `upload` embed, sent alone; P9's replay exists for a
-  dropped connection (`history` from the last log position seen), not across a bot restart.
+  from. Apron specifics (P7): audio is an MP3 `upload` embed, sent alone; P9's replay is built, for
+  Apron only (`src/replay.ts`): after a dropped connection and after a restart alike, bounded and
+  folded into a few turns. Positions come from the channel; the policy is channel-agnostic.
 
 ## The decision that shapes everything else: four doors, or one agent with four doors
 

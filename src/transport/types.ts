@@ -13,6 +13,12 @@ export interface InboundMessage {
 	userId?: string;
 	username?: string;
 	text: string;
+	/**
+	 * Where this message sits in its channel's log, when the channel keeps one (Apron). Positions are
+	 * decimal strings that order as numbers; the agent persists the newest one it has taken in, so a
+	 * restart can replay what arrived while it was down (src/replay.ts).
+	 */
+	position?: string;
 }
 
 export interface Transport {
@@ -38,6 +44,14 @@ export interface Transport {
 	 * must cope with that (the text reply is the source of truth, never the audio).
 	 */
 	sendVoice?(chatId: string, audio: VoiceAudio): Promise<void>;
+	/**
+	 * What arrived while the agent was not listening: the messages after `since` (the newest position
+	 * it took in), oldest first and each carrying its position, plus the position to resume from next
+	 * time, which is past everything the channel had when asked. With `since` undefined — a first
+	 * boot, no baseline — it returns no messages and the current position, so nothing older is ever
+	 * replayed. Only a channel with a server-side log can answer; the others are asked nothing.
+	 */
+	missed?(since: string | undefined): Promise<{ messages: InboundMessage[]; position: string }>;
 	/**
 	 * End this chat's "typing" indicator once the inference turn is over — before delivery
 	 * work continues (voice synthesis, chunked sends). Optional; the reply's own send is

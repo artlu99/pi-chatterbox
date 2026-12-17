@@ -5,6 +5,7 @@ import { Agent } from "./agent.js";
 import { describeVenice, veniceMode } from "./providers.js";
 import { PocketTts, describeVoice } from "./tts.js";
 import { Forwarder } from "./forward.js";
+import { ReplayCursor, planReplay } from "./replay.js";
 import { Persona } from "./persona.js";
 import type { InboundMessage, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
@@ -109,6 +110,14 @@ async function main(): Promise<void> {
 	// a SIGKILL leaves the socket file, and the next boot proves it dead and takes over.
 	const lock = await acquireProfileLock(path.join(process.cwd(), "data", "profiles", PROFILE, "agent.lock"));
 
+	// Channels that keep a log (Apron) can say what arrived while the agent was down. Each has a
+	// cursor — the newest position durably taken in (src/replay.ts) — opened before the transports
+	// start, so a live message's position is kept from the first one.
+	const replays = new Map<Transport, ReplayCursor>();
+	for (const transport of transports) {
+		if (transport.missed) replays.set(transport, await ReplayCursor.open(path.join(process.cwd(), "data", "profiles", PROFILE, `${transport.name}-cursor.json`)));
+	}
+
 	const agent = await Agent.open({
 		profile: PROFILE,
 		dataDir: path.join(process.cwd(), "data"),
@@ -139,16 +148,16 @@ async function main(): Promise<void> {
 	// A handler already running when shutdown begins finishes first, so an answer in flight is
 	// delivered (and a local command still prints) before the harness closes under it.
 	const inFlight = new Set<Promise<void>>();
-	const handleMessage = (transport: Transport, msg: InboundMessage): Promise<void> => {
+	const handleMessage = (transport: Transport, msg: InboundMessage, taken?: () => void): Promise<void> => {
 		// Never rejects: a failure to reply is logged, not a fatal unhandled rejection.
-		const done: Promise<void> = handle(transport, msg)
+		const done: Promise<void> = handle(transport, msg, taken)
 			.catch((err) => console.error("[handler] failed:", err))
 			.finally(() => inFlight.delete(done));
 		inFlight.add(done);
 		return done;
 	};
 
-	async function handle(transport: Transport, msg: InboundMessage): Promise<void> {
+	async function handle(transport: Transport, msg: InboundMessage, taken?: () => void): Promise<void> {
 		const requestId = `${transport.name}:${msg.chatId}:${msg.messageId}`; // durable idempotency key
 		if (transport.name === "cli" && msg.text === "/prompt") {
 			// Local only: the persona layers and the rest of the system prompt, in order.
@@ -167,7 +176,11 @@ async function main(): Promise<void> {
 			// The sentinel is re-checked per turn; a flip drains pending summaries under the old
 			// compactor before swapping, so no pending message is ever built by the other provider.
 			await agent.applyModelPair();
-			await agent.ask(msg.text, requestId);
+			await agent.ask(msg.text, requestId, async () => {
+				// The input is in the journal from here, so a channel with a log may move its cursor past it.
+				if (msg.position) await replays.get(transport)?.advance(msg.position);
+				taken?.();
+			});
 			transport.endTyping?.(msg.chatId); // the turn is over; voice synthesis and delivery run silent
 			console.log(`[${transport.name}/${msg.chatId}] replied in ${((Date.now() - started) / 1000).toFixed(1)} s`);
 			// The sweep delivers this answer (and anything else the journal owes), voice-first.
@@ -196,6 +209,25 @@ async function main(): Promise<void> {
 	live = shutdown; // from here on — the agent exists — signals run the graceful stop
 
 	await Promise.all(transports.map((t) => t.start((msg) => handleMessage(t, msg), () => void (closing ? undefined : shutdown("EOF")))));
+	// What arrived while the agent was down, on the channels that can say: bounded, and folded into a
+	// few turns (src/replay.ts). Each turn is in the journal before the cursor moves past it.
+	for (const [transport, cursor] of replays) {
+		const read = transport.missed;
+		if (!read) continue;
+		try {
+			const { messages, position } = await read.call(transport, cursor.at);
+			const turns = planReplay(messages);
+			if (turns.length > 0) console.log(`[replay] ${messages.length} message(s) arrived on ${transport.name} while the agent was away — ${turns.length} turn(s)`);
+			for (const turn of turns) {
+				const taken = Promise.withResolvers<void>();
+				void handleMessage(transport, turn, () => taken.resolve()).then(() => taken.resolve(), () => taken.resolve());
+				await taken.promise;
+			}
+			await cursor.advance(position);
+		} catch (error) {
+			console.error(`[replay] could not read what arrived on ${transport.name} while the agent was away:`, error instanceof Error ? error.message : error);
+		}
+	}
 	forwarder.start(); // catch-up sweep now, then one every 10 s for answers that settle with nobody waiting
 
 	console.log(

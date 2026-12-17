@@ -10,10 +10,11 @@ const OWNER = "owner-1";
 const STRANGER = "stranger-9";
 const allow: Allow = { me: ME, userIds: new Set([OWNER]), roomIds: ["general"] };
 
-let counter = 100;
+/** Log positions are commit times in epoch milliseconds (PROTOCOL.md §2.1) — the replay window is a time bound on them. */
+let clock = Date.now();
 /** A message as the server broadcasts it: a creation snapshot in `general`. */
 function post(from: string, text: string, extra: Partial<ApronMessage> = {}): ApronMessage {
-	const id = String(++counter);
+	const id = String(++clock);
 	return { message_id: id, log_id: id, room_id: "general", from: { user_id: from, name: from.toUpperCase() }, body: { text }, ...extra };
 }
 
@@ -21,7 +22,7 @@ test("classify: a new message from an allowed user, in a room the agent lives in
 	const message = post(OWNER, "hello there");
 	assert.deepEqual(classify(message, allow), {
 		ok: true,
-		message: { chatId: "general", messageId: message.message_id, userId: OWNER, username: "OWNER-1", text: "hello there" },
+		message: { chatId: "general", messageId: message.message_id, position: message.log_id, userId: OWNER, username: "OWNER-1", text: "hello there" },
 	});
 	// A user with no display name goes by its id.
 	const nameless = classify({ ...message, from: { user_id: OWNER } }, allow);
@@ -71,7 +72,7 @@ class FakeSocket implements ApronSocket {
 }
 
 /** Enough of apron-go for the transport: every connection is one FakeSocket, greeted like the real server. */
-function fakeApron(options: { denied?: boolean; history?: ApronMessage[]; refuseUpload?: boolean; ping?: number } = {}) {
+function fakeApron(options: { denied?: boolean; history?: ApronMessage[]; latestLogId?: number; historyLogId?: number; refuseUpload?: boolean; ping?: number } = {}) {
 	const sockets: FakeSocket[] = [];
 	const uploads: Array<{ url: string; contentType: string | undefined; bytes: string }> = [];
 	let ids = 0;
@@ -88,7 +89,9 @@ function fakeApron(options: { denied?: boolean; history?: ApronMessage[]; refuse
 			} else if (frame.method === "room_join") reply({});
 			else if (frame.method === "history") {
 				const after = Number(frame.params?.after ?? 0);
-				reply({ messages: (options.history ?? []).filter((m) => Number(m.log_id) > after), last_log_id: String(after), more: false });
+				const messages = (options.history ?? []).filter((m) => Number(m.log_id) >= after); // `after` is inclusive, as on the real server
+				const newest = Math.max(options.latestLogId ?? 0, ...messages.map((m) => Number(m.log_id))); // the log's own newest position, whatever was asked for
+				reply({ messages, last_log_id: messages.at(-1)?.log_id, latest_log_id: String(newest), history_log_id: String(options.historyLogId ?? 0), more: false });
 			} else if (frame.method === "message") {
 				const body = frame.params?.body as { embeds?: unknown[] } | undefined;
 				reply({ message_id: "500", embeds: (body?.embeds ?? []).map(() => ({ kind: "upload", write_url: `http://apron.fake/write/${++ids}` })) });
@@ -144,12 +147,40 @@ test("transport: an allowed message reaches the handler, and the reply is a Mark
 	await h.start();
 	const message = post(OWNER, "what is the capital of France?");
 	h.server.sockets[0]!.receive({ method: "message", params: message });
-	assert.deepEqual(h.received, [{ chatId: "general", messageId: message.message_id, userId: OWNER, username: "OWNER-1", text: "what is the capital of France?" }]);
+	assert.deepEqual(h.received, [{ chatId: "general", messageId: message.message_id, position: message.log_id, userId: OWNER, username: "OWNER-1", text: "what is the capital of France?" }]);
 	await h.transport.send("general", "**Paris.**");
 	const sent = h.server.sockets[0]!.requests("message");
 	assert.equal(sent.length, 1);
 	assert.deepEqual(sent[0]!.params, { room_id: "general", body: { text: "**Paris.**", format: "markdown" } });
 	await h.transport.stop();
+});
+
+test("transport: the agent's own token never reaches a room", async () => {
+	const h = harness();
+	await h.start();
+	await h.transport.send("general", "my token is secret-token, honestly");
+	assert.deepEqual(h.server.sockets[0]!.requests("message")[0]!.params?.body, { text: "my token is [redacted], honestly", format: "markdown" });
+	await h.transport.stop();
+});
+
+test("missed: says so when the server no longer keeps history back to the cursor, instead of answering as if nothing were missing", async () => {
+	const first = post(OWNER, "first");
+	const second = post(OWNER, "second");
+	const h = harness({ server: fakeApron({ history: [second], historyLogId: Number(first.log_id) + 1 }) });
+	const warnings: string[] = [];
+	const saved = console.warn;
+	console.warn = (message: string) => warnings.push(String(message));
+	try {
+		await h.start();
+		assert.deepEqual((await h.transport.missed(first.log_id)).messages.map((m) => m.text), ["second"]);
+		assert.match(warnings.at(-1) ?? "", new RegExp(`keeps history only from ${Number(first.log_id) + 1}, past the replay position ${first.log_id}`));
+		warnings.length = 0;
+		await h.transport.missed(String(Number(first.log_id) + 1)); // the cursor is inside what the server keeps: nothing to say
+		assert.deepEqual(warnings, []);
+	} finally {
+		console.warn = saved;
+		await h.transport.stop();
+	}
 });
 
 test("transport: a stranger's message, the agent's own echo and an edit never reach the handler", async () => {
@@ -222,7 +253,7 @@ test("transport: a refused token fails the start in plain words, and there is no
 test("transport: a reconnect replays what arrived while the connection was down — the latest snapshot of each, and nothing seen live", async () => {
 	const seenLive = post(OWNER, "seen live");
 	const missed = post(OWNER, "sent during the gap");
-	const editedInGap = { ...missed, log_id: "9998", body: { text: "sent during the gap, then edited" } };
+	const editedInGap = { ...missed, log_id: String(Number(missed.log_id) + 1), body: { text: "sent during the gap, then edited" } };
 	const h = harness({ server: fakeApron({ history: [seenLive, missed, editedInGap] }) });
 	await h.start();
 	h.server.sockets[0]!.receive({ method: "message", params: seenLive });
@@ -232,6 +263,42 @@ test("transport: a reconnect replays what arrived while the connection was down 
 	assert.equal(h.server.sockets.length, 2);
 	assert.deepEqual(h.server.sockets[1]!.requests("history")[0]?.params, { after: String(Number(seenLive.log_id) + 1), limit: 1000 });
 	assert.deepEqual(h.received.map((m) => m.text), ["seen live", "sent during the gap, then edited"]);
+	await h.transport.stop();
+});
+
+test("transport: a reconnect folds what arrived in the gap into one turn, so the agent answers where the conversation ended up", async () => {
+	const history = [post(OWNER, "first thing"), post(OWNER, "second thing"), post(STRANGER, "not mine to answer"), post(OWNER, "third thing")];
+	const h = harness({ server: fakeApron({ history }) });
+	await h.start();
+	h.server.sockets[0]!.close(); // the connection drops before anything arrived live
+	await sleep(40); // reconnect (no delay here), sign in, catch up
+	assert.equal(h.server.sockets.length, 2);
+	assert.deepEqual(h.received, [
+		{
+			chatId: "general",
+			messageId: `${history[0]!.message_id}..${history[3]!.message_id}`,
+			userId: OWNER,
+			username: "OWNER-1",
+			position: history[3]!.log_id,
+			text: "(3 messages sent while you were away, oldest first)\nfirst thing\nsecond thing\nthird thing",
+		},
+	]);
+	await h.transport.stop();
+});
+
+test("missed: a first boot takes a baseline and replays nothing; afterwards it is what came after the cursor, each with its position", async () => {
+	const first = post(OWNER, "first");
+	const second = post(OWNER, "second");
+	const h = harness({ server: fakeApron({ history: [first, second], latestLogId: Number(second.log_id) + 5 }) });
+	await h.start();
+	// The baseline is the channel's own newest position — not this process's clock, which may run ahead of it.
+	assert.deepEqual(await h.transport.missed(undefined), { messages: [], position: String(Number(second.log_id) + 5) }, "a baseline only");
+	const expected = { chatId: "general", messageId: second.message_id, userId: OWNER, username: "OWNER-1", text: "second", position: second.log_id };
+	assert.deepEqual(await h.transport.missed(first.log_id), { messages: [expected], position: String(Number(second.log_id) + 5) });
+	// A message that arrived live during this boot is never handed over twice by a replay.
+	h.server.sockets[0]!.receive({ method: "message", params: second });
+	assert.deepEqual(h.received, [expected]);
+	assert.deepEqual((await h.transport.missed("0")).messages.map((m) => m.text), ["first"]);
 	await h.transport.stop();
 });
 

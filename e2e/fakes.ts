@@ -343,6 +343,10 @@ export class FakeApron {
 	/** Every `typing` value the bot sent, in order. */
 	readonly typing: number[] = [];
 	signIns = 0;
+	/** The room's log, for `history`: what "arrived" before the bot connected. */
+	history: Array<{ message_id: string; log_id: string; room_id: string; from: { user_id: string; name?: string }; body: { text?: string } }> = [];
+	/** The log's newest position, as `latest_log_id` reports it. */
+	latestLogId = Date.now();
 	private readonly wss = new WebSocketServer({ noServer: true });
 	private socket: WebSocket | null = null;
 	private counter = 1_000;
@@ -357,14 +361,19 @@ export class FakeApron {
 				const frame = JSON.parse(String(data)) as {
 					id?: string;
 					method?: string;
-					params?: { room_id?: string; body?: { text?: string; embeds?: Array<{ kind: string }> }; typing?: number };
+					params?: { room_id?: string; after?: string; body?: { text?: string; embeds?: Array<{ kind: string }> }; typing?: number };
 				};
 				const reply = (result: unknown) => ws.send(JSON.stringify({ id: frame.id, result }));
 				if (frame.method === "auth") {
 					this.signIns++;
 					reply({ you: { user_id: APRON_BOT_ID, name: "Juno" } });
 				} else if (frame.method === "room_join") reply({});
-				else if (frame.method === "history") reply({ messages: [], more: false });
+				else if (frame.method === "history") {
+					const after = Number(frame.params?.after ?? 0);
+					const messages = this.history.filter((m) => Number(m.log_id) >= after); // `after` is inclusive, as on the real server
+					const newest = Math.max(this.latestLogId, ...messages.map((m) => Number(m.log_id))); // the log's own newest position
+					reply({ messages, last_log_id: messages.at(-1)?.log_id, latest_log_id: String(newest), more: false });
+				}
 				else if (frame.method === "activity") this.typing.push(frame.params!.typing!);
 				else if (frame.method === "message") {
 					const { room_id: roomId, body = {} } = frame.params ?? {};
