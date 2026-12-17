@@ -41,7 +41,14 @@ export interface ProfileLock {
 	release(): void;
 }
 
-export async function acquireProfileLock(lockPath: string): Promise<ProfileLock> {
+export interface ProfileLockOptions {
+	/** How often the holder re-probes its own path; 0 disables the check. Default 15_000. */
+	checkMs?: number;
+	/** Called when the path stops answering with our pid — someone else owns the profile now. Default: log and exit(1). */
+	onLost?: (note: string) => void;
+}
+
+export async function acquireProfileLock(lockPath: string, options: ProfileLockOptions = {}): Promise<ProfileLock> {
 	if (lockPath.length > 100) {
 		// Unix socket paths cap at 108 bytes; fail in plain words instead of uv's error.
 		throw new Error(`profile lock path too long for a Unix socket (${lockPath.length} > 100): ${lockPath}`);
@@ -60,9 +67,32 @@ export async function acquireProfileLock(lockPath: string): Promise<ProfileLock>
 		const server = net.createServer(serveIdentity);
 		try {
 			await listen(server, lockPath);
+			// The stale-takeover rm below can, in a racing-boot window, delete a LIVE holder's
+			// socket file; that holder then runs with an unlinked path and a later boot binds it
+			// cleanly — two writers. The holder therefore keeps checking that the path still
+			// answers with its own pid, and stops loudly when it does not.
+			const checkMs = options.checkMs ?? 15_000;
+			let watchdog: NodeJS.Timeout | undefined;
+			if (checkMs > 0) {
+				watchdog = setInterval(() => {
+					void probe(lockPath).then((holder) => {
+						if (holder?.pid === process.pid) return;
+						clearInterval(watchdog);
+						const note = holder?.pid !== undefined ? `pid ${holder.pid} owns ${lockPath} now` : `${lockPath} no longer answers`;
+						if (options.onLost) {
+							options.onLost(note);
+						} else {
+							console.error(`profile lock lost: ${note} — stopping so two writers never share one database`);
+							process.exit(1);
+						}
+					});
+				}, checkMs);
+				watchdog.unref();
+			}
 			return {
 				path: lockPath,
 				release: () => {
+					if (watchdog) clearInterval(watchdog);
 					server.close();
 					try {
 						fs.rmSync(lockPath, { force: true });

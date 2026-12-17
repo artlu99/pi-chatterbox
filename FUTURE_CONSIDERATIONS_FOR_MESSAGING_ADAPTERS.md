@@ -46,7 +46,7 @@ actually wanted. Everything below applies to both — that is the point of makin
 | Conversation identity | `chatId` = channel id; a thread's own id | "Where does this reply go, and does it point at the message that triggered it?" |
 | Voice | `sendVoice`: WAV → OGG/Opus → bubble | Core is already generic (`deliver.ts`, `audio.ts`); the adapter only adds fidelity. |
 | Local commands | `/prompt`, `/memory`, gated on `transport.name === "cli"` in `index.ts` | "Intercept before the model." Every platform has a native notion of command. |
-| Delivery | `send()` returns void | The core never learns whether a reply landed (README "Known gaps"). |
+| Delivery | `send()` returns void | The core never learns whether a reply landed (README "Known limits"; durable delivery since 2026-12-16 narrowed this — see src/forward.ts). |
 | Replays | `requestId` dedupes the run | The run is protected, the reply is not (see P9). |
 
 ## Proposed primitives (names provisional)

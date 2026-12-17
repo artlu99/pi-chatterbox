@@ -8,8 +8,6 @@ import { Forwarder } from "./forward.js";
 import { Persona } from "./persona.js";
 import type { InboundMessage, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
-import { TelegramTransport } from "./transport/telegram.js";
-import { SlackTransport } from "./transport/slack.js";
 import { acquireProfileLock } from "./single-writer.js";
 
 // Node's own .env loader: real env wins, inline ` # comments` are comments, a missing file is fine.
@@ -41,12 +39,8 @@ async function createTransport(): Promise<Transport> {
 		case "discord":
 			// Loaded on demand: discord.js is a real dependency, but the CLI shouldn't pay to start it.
 			return (await import("./transport/discord.js")).DiscordTransport.fromEnv();
-		case "telegram":
-			return new TelegramTransport();
-		case "slack":
-			return new SlackTransport();
 		default:
-			console.error(`Unknown CHANNEL "${CHANNEL}" (cli | telegram | discord | slack)`);
+			console.error(`Unknown CHANNEL "${CHANNEL}" (cli | discord)`);
 			process.exit(1);
 	}
 }
@@ -151,7 +145,11 @@ async function main(): Promise<void> {
 			await forwarder.sweep();
 		} catch (err) {
 			console.error("[agent] failed:", err);
-			await transport.send(msg.chatId, `error: ${err instanceof Error ? err.message : String(err)}`);
+			// The bubble keeps a readable sentence; the full error — provider JSON and all — is in
+			// the log line above.
+			const message = err instanceof Error ? err.message : String(err);
+			const short = message.length > 300 ? `${message.slice(0, 300).trimEnd()} …` : message;
+			await transport.send(msg.chatId, `error: ${short}`);
 		}
 	}
 

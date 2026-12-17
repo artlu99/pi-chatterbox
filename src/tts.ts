@@ -131,12 +131,12 @@ export class PocketTts {
 
 	/** Speech for `text`, verbatim bytes. `null` when the gate, the service, or the cap says no. */
 	async speak(text: string): Promise<VoiceAudio | null> {
-		const gate = voiceGate(text, this.maxChars);
+		const speech = speakable(text);
+		const gate = voiceGate(text, this.maxChars, speech);
 		if (gate) {
 			console.debug(`[tts] reply gated from voice: ${gate}`);
 			return null;
 		}
-		const speech = speakable(text);
 		if (!speech) return null;
 		// The start marker for the generation — the longest silence in a voice reply.
 		console.debug(`[tts] voicing ${speech.length} chars…`);
@@ -191,14 +191,14 @@ const CHARS_PER_SECOND = 15;
  * commas) — while the budget is checked against the speakable text, which is what would
  * be synthesized. All-or-nothing: one reason gates the whole reply, which then goes out
  * as text (deliverReply's fallback), exactly where the journal keeps it anyway.
+ * `speech` lets a caller that already ran `speakable` pass it in, so it runs once.
  */
-export function voiceGate(text: string, maxChars: number): string | null {
+export function voiceGate(text: string, maxChars: number, speech: string = speakable(text)): string | null {
 	const reasons: string[] = [];
 	if (FENCE.test(text)) reasons.push("code fence");
 	if (LIST_MARKER.test(text) || ORDERED_MARKER.test(text)) reasons.push("list");
 	if (MD_LINK.test(text) || BARE_URL.test(text)) reasons.push("link");
 	if (TABLE_ROW.test(text)) reasons.push("table");
-	const speech = speakable(text);
 	if (maxChars > 0 && speech.length > maxChars) {
 		reasons.push(`over the ${maxChars}-char voice budget (~${Math.round(maxChars / CHARS_PER_SECOND)} s of speech at ~${CHARS_PER_SECOND} chars/s)`);
 	}

@@ -15,6 +15,13 @@ import type { PocketTts } from "./tts.js";
  * much audio it carries — so a quiet stretch between bubbles is never a mystery.
  */
 export async function deliverReply(transport: Transport, tts: PocketTts | undefined, chatId: string, answer: string): Promise<void> {
+	// An answer with no text (a tool-only run) would otherwise deliver as nothing at all —
+	// typing stops, no bubble, no error. Name what happened, as text; a meta-line is not
+	// worth synthesizing.
+	if (!answer.trim()) {
+		await transport.send(chatId, "(no text reply)");
+		return;
+	}
 	if (!tts || !transport.sendVoice) {
 		await transport.send(chatId, answer);
 		return;

@@ -112,6 +112,16 @@ test("e2e venice: an empty wallet ledger tops up over x402, then the same turn s
 		assert.ok(fakes.venice.balanceFetches.length >= 1, "the ledger was confirmed before the retry");
 		assert.ok(fakes.venice.balanceUsd > 4.9, `the fake debited the served call: ${fakes.venice.balanceUsd}`);
 
+		// Drain the ledger and run a second turn: the 402 dance must show attempt 2/3 — the
+		// top-up counter is per process, so a fresh wrapper per request (which would reset it
+		// to 1/3 per turn) would let a failure loop spend without bound.
+		fakes.venice.balanceUsd = 0;
+		fakes.discord.sendDm(OWNER_ID, "Say the thing again, venice");
+		await until(() => fakes.discord.textMessages.length === 2, "the second reply after its own top-up");
+		assert.equal(fakes.discord.textMessages[1]!.content, "VENICE-REPLY");
+		assert.match(bot.output, /\(attempt 2\/3\)/, "the same process's counter carried across turns");
+		assert.equal(fakes.venice.paymentHeaders.length, 2, "one signed top-up per drained turn");
+
 		const code = await bot.stop();
 		assert.equal(code, 0);
 	} finally {

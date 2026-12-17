@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -82,4 +83,25 @@ test("a junk file at the lock path is not a live holder: it is removed and rebou
 	assert.equal(fs.existsSync(lockPath), true, "our own socket now sits at the path");
 	lock.release();
 	assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("the holder notices when its lock path is taken over, and reports it exactly once", { timeout: 5_000 }, async () => {
+	const lockPath = tmpLockPath();
+	const lost: string[] = [];
+	const lock = await acquireProfileLock(lockPath, { checkMs: 20, onLost: (note) => lost.push(note) });
+	assert.deepEqual(lost, [], "quiet while the path answers with our pid");
+
+	// The takeover the guard cannot prevent: our socket file is deleted and another server
+	// binds the now-free path (a racing boot's stale takeover can do this to a live holder).
+	fs.rmSync(lockPath, { force: true });
+	const impostor = net.createServer((socket) => socket.end("424242 2026-12-17T00:00:00.000Z other-process.js\n"));
+	await new Promise<void>((resolve) => impostor.listen(lockPath, resolve));
+
+	await sleep(200);
+	assert.equal(lost.length, 1, `exactly one loss report: ${lost.join(" | ")}`);
+	// Which report depends on whether the watchdog probed in the instant the path was empty
+	// (between the delete and the impostor's bind) or after the impostor answered.
+	assert.match(lost[0]!, /pid 424242 owns|no longer answers/);
+	lock.release(); // must not throw even after the watchdog fired
+	impostor.close();
 });

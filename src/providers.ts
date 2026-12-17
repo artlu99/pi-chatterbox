@@ -266,13 +266,16 @@ export function veniceProvider(env: Record<string, string | undefined> = process
 					},
 				};
 	const inner = openAICompletionsApi();
+	// Created once, not per request: the wrapper's top-up counter is VENICE_TOPUP_MAX_PER_PROCESS
+	// (a per-process bound on auto-spend), and its client session and low-balance warn live for
+	// the process too. A fresh wrapper per request would reset the bound on every turn.
+	const fetcher = mode === "wallet" ? walletFetch(baseUrl, walletKey!, env) : undefined;
 	const api =
 		mode === "wallet"
 			? {
-					stream: ((model, context, options) =>
-						inner.stream(model, context, { ...options, fetch: walletFetch(baseUrl, walletKey!, env) })) as typeof inner.stream,
+					stream: ((model, context, options) => inner.stream(model, context, { ...options, fetch: fetcher })) as typeof inner.stream,
 					streamSimple: ((model, context, options) =>
-						inner.streamSimple(model, context, { ...options, fetch: walletFetch(baseUrl, walletKey!, env) })) as typeof inner.streamSimple,
+						inner.streamSimple(model, context, { ...options, fetch: fetcher })) as typeof inner.streamSimple,
 				}
 			: inner;
 	return createProvider({ id: "venice_ai", name: "Venice.ai", baseUrl, auth: { apiKey: auth }, models: veniceModels(baseUrl), api });

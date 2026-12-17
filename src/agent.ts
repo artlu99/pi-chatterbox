@@ -353,6 +353,10 @@ export class Agent {
 	 * submissions (memory writes, continues) are skipped: only inputs are owed a reply.
 	 */
 	async inputsSince(since: number): Promise<DeliveryInput[]> {
+		// The walk starts at the conversation's first submission every time: pi-durable's
+		// SubmissionQuery has no after-id filter to push the cursor down. One indexed scan per
+		// sweep is cheap at personal scale; worth revisiting only if pi-durable grows an id
+		// bound or the journal reaches hundreds of thousands of rows.
 		const out: DeliveryInput[] = [];
 		let cursor: Cursor | undefined;
 		for (;;) {

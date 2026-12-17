@@ -9,12 +9,16 @@ const audio: VoiceAudio = { data: new Uint8Array([1, 2, 3]), mimeType: "audio/wa
 /** A transport that records what was sent, in order. voiceBehavior: how sendVoice behaves. */
 function fakeTransport(voiceBehavior: "ok" | "throws" | "absent" = "ok") {
 	const calls: string[] = [];
+	const texts: string[] = [];
 	const transport: Transport = {
 		name: "discord",
 		context: "",
 		start: async () => {},
 		stop: async () => {},
-		send: async () => void calls.push("text"),
+		send: async (_chatId, text) => {
+			calls.push("text");
+			texts.push(text);
+		},
 		...(voiceBehavior === "absent"
 			? {}
 			: {
@@ -24,7 +28,7 @@ function fakeTransport(voiceBehavior: "ok" | "throws" | "absent" = "ok") {
 					},
 				}),
 	};
-	return { transport, calls };
+	return { transport, calls, texts };
 }
 
 const tts = (result: VoiceAudio | null): PocketTts => ({ speak: async () => result } as unknown as PocketTts);
@@ -62,4 +66,11 @@ test("deliver: without the service, or on a voiceless channel, it is plain text"
 	const voiceless = fakeTransport("absent");
 	await deliverReply(voiceless.transport, tts(audio), "chat", "the answer");
 	assert.deepEqual(voiceless.calls, ["text"]);
+});
+
+test("deliver: an answer with no text is named, never delivered as silence", async () => {
+	const { transport, calls, texts } = fakeTransport();
+	await deliverReply(transport, tts(audio), "chat", "  \n");
+	assert.deepEqual(calls, ["text"], "not voiced, not skipped");
+	assert.deepEqual(texts, ["(no text reply)"]);
 });

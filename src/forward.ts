@@ -5,6 +5,8 @@ import type { PocketTts } from "./tts.js";
 
 /** How often the sweep looks for answers that settled with nobody waiting: resumed runs, admissions after a restart. */
 const SWEEP_MS = 10_000;
+/** Failed sweeps tolerated for one input before it is given up on, so a permanently dead chat cannot block every other one. */
+const GIVE_UP_AFTER_SWEEPS = 5;
 
 /** One input submission of the root conversation, as the delivery sweep sees it. */
 export interface DeliveryInput {
@@ -57,6 +59,8 @@ export class Forwarder {
 	private sweeping = false;
 	private inFlight: Promise<void> = Promise.resolve();
 	private timer: ReturnType<typeof setInterval> | undefined;
+	/** Consecutive failed sweeps per input id; cleared on success or give-up. In memory only — a restart resets the budget. */
+	private readonly failures = new Map<number, number>();
 
 	private constructor(private readonly opts: ForwarderOptions) {}
 
@@ -104,21 +108,42 @@ export class Forwarder {
 				// submission's — is still owed, so the sweep stops here and tries again later.
 				if (input.status === "queued" || input.status === "placed") return;
 				const chatId = chatIdOf(input.requestId, this.opts.transport.name);
-				if (!chatId) {
-					console.warn(`[delivery] submission ${input.id} names no chat on "${this.opts.transport.name}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`);
-				} else if (input.status === "done") {
-					const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
-					await deliverReply(this.opts.transport, this.opts.tts, chatId, text);
-				} else {
-					const detail = input.detail === undefined ? "" : ` (${JSON.stringify(input.detail)})`;
-					await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason}${detail}`);
+				try {
+					if (!chatId) {
+						console.warn(`[delivery] submission ${input.id} names no chat on "${this.opts.transport.name}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`);
+					} else if (input.status === "done") {
+						const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
+						await deliverReply(this.opts.transport, this.opts.tts, chatId, text);
+					} else {
+						// The chat gets plain words: a string detail is the provider's own message and
+						// rides along; an object detail is raw provider JSON — logged, not bubbled.
+						if (typeof input.detail === "string" && input.detail) {
+							await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason} (${input.detail})`);
+						} else {
+							if (input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
+							await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason}`);
+						}
+					}
+				} catch (error) {
+					const why = error instanceof Error ? error.message : String(error);
+					const count = (this.failures.get(input.id) ?? 0) + 1;
+					this.failures.set(input.id, count);
+					if (count < GIVE_UP_AFTER_SWEEPS) {
+						// Probably transient (transport down, TTS gone): stop here — the cursor still
+						// names the last delivered reply, and the next sweep retries the same reply.
+						console.error(`[delivery] submission ${input.id} failed to deliver (${count}/${GIVE_UP_AFTER_SWEEPS}), retrying on the next sweep: ${why}`);
+						return;
+					}
+					// Permanent (a deleted channel, the bot kicked from the guild): skipping this one
+					// unblocks every later chat; at-least-once loses to never-delivering at all.
+					console.error(`[delivery] giving up on submission ${input.id} → chat ${chatId} after ${count} failed sweeps: ${why} — later replies are no longer blocked by it`);
 				}
+				this.failures.delete(input.id);
 				this.cursor = input.id;
 				await this.save();
 			}
 		} catch (error) {
-			// Delivery failed (transport down, TTS gone): stop here — the cursor still names the
-			// last delivered reply, and the next sweep retries the undelivered tail.
+			// The scan itself failed (database, disk): nothing was delivered; retry whole next sweep.
 			console.error("[delivery] sweep stopped early, retrying on the next sweep:", error instanceof Error ? error.message : error);
 		}
 	}

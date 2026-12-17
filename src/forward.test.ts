@@ -76,17 +76,76 @@ test("sweep: delivers owed answers voice-first, in order, and persists the curso
 	assert.equal(sent.length, 2);
 });
 
-test("sweep: an unanswered input notifies the chat as text, from the journal's reason", async () => {
+test("sweep: an unanswered input notifies the chat as text — a string detail rides along, a JSON one is logged only", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "forward-"));
 	const { transport, sent } = fakeTransport();
-	const forwarder = await Forwarder.open({
-		inputsSince: journal([{ id: 2, requestId: "discord:55:1", status: "unanswered", reason: "model_error", detail: { code: 401 } }]),
-		entryText: async () => "never",
-		transport,
-		cursorFile: seed(dir),
-	});
-	await forwarder.sweep();
-	assert.deepEqual(sent, [{ kind: "text", chatId: "55", text: 'run ended without an answer: model_error ({"code":401})' }]);
+	const logs: string[] = [];
+	const saved = console.warn;
+	console.warn = (message: string) => logs.push(String(message));
+	try {
+		const forwarder = await Forwarder.open({
+			inputsSince: journal([
+				{ id: 2, requestId: "discord:55:1", status: "unanswered", reason: "model_error", detail: { code: 401 } },
+				{ id: 3, requestId: "discord:55:2", status: "unanswered", reason: "model_error", detail: "the Venice ledger is empty — fund it with USDC on Base" },
+			]),
+			entryText: async () => "never",
+			transport,
+			cursorFile: seed(dir),
+		});
+		await forwarder.sweep();
+		assert.deepEqual(sent, [
+			{ kind: "text", chatId: "55", text: "run ended without an answer: model_error" },
+			{ kind: "text", chatId: "55", text: "run ended without an answer: model_error (the Venice ledger is empty — fund it with USDC on Base)" },
+		]);
+		assert.match(logs[0]!, /submission 2 failed: model_error \{"code":401\}/);
+	} finally {
+		console.warn = saved;
+	}
+});
+
+test("sweep: a permanently failing send is given up on after five sweeps, unblocking the replies behind it", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "forward-"));
+	const errors: string[] = [];
+	const saved = console.error;
+	console.error = (message: string) => errors.push(String(message));
+	try {
+		// Submission 1's channel was deleted; submission 2's chat is fine.
+		let failing = true;
+		const delivered: Array<{ chatId: string; text: string }> = [];
+		const transport: Transport = {
+			name: "discord",
+			context: "",
+			start: async () => {},
+			stop: async () => {},
+			send: async (chatId, text) => {
+				if (failing) throw new Error("Unknown Channel");
+				delivered.push({ chatId, text });
+			},
+		};
+		const inputs: DeliveryInput[] = [
+			{ id: 1, requestId: "discord:55:9", status: "done", answerId: 100 },
+			{ id: 2, requestId: "discord:55:10", status: "done", answerId: 101 },
+		];
+		const forwarder = await Forwarder.open({
+			inputsSince: journal(inputs),
+			entryText: async (id) => `answer-${id}`,
+			transport,
+			cursorFile: seed(dir),
+		});
+		for (let sweep = 0; sweep < 4; sweep++) await forwarder.sweep();
+		assert.equal(delivered.length, 0, "still owed, still retrying");
+		assert.equal(JSON.parse(readFileSync(join(dir, "delivery-cursor.json"), "utf8")).lastDelivered, 0);
+		await forwarder.sweep(); // the fifth failure gives up on submission 1
+		assert.ok(errors.some((line) => /giving up on submission 1/.test(line)), errors.join("\n"));
+		assert.equal(JSON.parse(readFileSync(join(dir, "delivery-cursor.json"), "utf8")).lastDelivered, 1);
+		// The tail is no longer blocked: a healthy sweep delivers what is behind the dead one.
+		failing = false;
+		await forwarder.sweep();
+		assert.deepEqual(delivered, [{ chatId: "55", text: "answer-101" }]);
+		assert.equal(JSON.parse(readFileSync(join(dir, "delivery-cursor.json"), "utf8")).lastDelivered, 2);
+	} finally {
+		console.error = saved;
+	}
 });
 
 test("sweep: a reply for another transport is marked delivered, never replayed here", async () => {
@@ -158,7 +217,7 @@ test("sweep: a failed send stops the sweep and retries the same reply next time 
 		});
 		await forwarder.sweep();
 		assert.equal(sent.length, 0); // nothing delivered, cursor untouched
-		assert.match(errors[0]!, /sweep stopped early/);
+		assert.match(errors[0]!, /submission 1 failed to deliver \(1\/5\), retrying on the next sweep/);
 		// The transport recovers: the same sweep delivers everything, in order.
 		const healthy = fakeTransport();
 		const forwarder2 = await Forwarder.open({
