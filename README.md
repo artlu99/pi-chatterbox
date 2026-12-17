@@ -55,7 +55,8 @@ There is a **standard pair** (conversation model + summary model, on Z.ai's
 flat-rate Coding Plan) and a **private pair** (on Venice.ai, paid per use from
 a prepaid crypto wallet). Which pair answers the next message is decided by the
 existence of one file, `.private`, next to the config: touch it, and the next
-message already runs privately; remove it to switch back — no restart, no
+conversation turn already runs privately (a message queued behind a long
+answer may join that answer's turn); remove it to switch back — no restart, no
 downtime. The memory is one shared history across both. That is a deliberate
 trade-off: this is a personal agent, one relationship; hard separation between
 eras needs a separate machine or OS user, not a flag.
@@ -116,6 +117,11 @@ channels and user list; two agents answering the same chat is loud and wrong.
 
 ## Known limits
 
+- **A reply can arrive twice, in one rare way or another.** After a crash
+  between sending a reply and recording it, the same reply may be delivered
+  again; and if the voice upload fails *after* Discord accepted it (a lost
+  acknowledgement), the text goes out alongside the voice bubble. Both are the
+  honest price of never silently losing a reply.
 - **Messages sent while it is down never reach it.** Discord does not replay
   history to a bot that was offline, and after a restart the bot deliberately
   shows *offline* until its memory has caught up — it would rather be honestly

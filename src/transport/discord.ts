@@ -142,6 +142,8 @@ const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\
 
 /** How long Discord shows a "typing" indicator after one call. */
 const TYPING_MS = 10_000;
+/** How long an ended turn's claim survives for its reply's send. Voice synthesis of a full-budget reply takes ~10 s; past this, the reply was given up on. */
+const CLAIM_TTL_MS = 30_000;
 
 export class DiscordTransport implements Transport {
 	readonly name = "discord";
@@ -154,8 +156,14 @@ export class DiscordTransport implements Transport {
 	private readonly client: Client;
 	private readonly typingIntervalMs: number;
 	private onMessage: ((msg: InboundMessage) => Promise<void>) | null = null;
-	/** Per chat: how many runs are in flight, the timer that keeps the typing indicator on, and whether a run's end already spent the reply's decrement. */
-	private readonly typing = new Map<string, { waiting: number; timer: NodeJS.Timeout; answered: boolean }>();
+	/** Per chat: how many runs are in flight and the timer that keeps the typing indicator on. */
+	private readonly typing = new Map<string, { waiting: number; timer: NodeJS.Timeout }>();
+	/**
+	 * Per chat, one claim per ended turn whose reply has not gone out yet (expiries, oldest
+	 * first). A reply send carries no turn identity, so claims expire: a send that finds only
+	 * expired claims falls back to decrementing, which can never leak a forever-typing state.
+	 */
+	private readonly claims = new Map<string, number[]>();
 	private stopped = false;
 
 	constructor(options: DiscordOptions) {
@@ -269,6 +277,7 @@ export class DiscordTransport implements Transport {
 	async stop(): Promise<void> {
 		this.stopped = true;
 		for (const chatId of [...this.typing.keys()]) this.typingDone(chatId);
+		this.claims.clear();
 		this.client.destroy();
 	}
 
@@ -299,7 +308,7 @@ export class DiscordTransport implements Transport {
 		}
 		const tick = () => void channel.sendTyping().catch(() => {});
 		tick();
-		this.typing.set(chatId, { waiting: 1, timer: setInterval(tick, this.typingIntervalMs), answered: false });
+		this.typing.set(chatId, { waiting: 1, timer: setInterval(tick, this.typingIntervalMs) });
 	}
 
 	private typingDone(chatId: string): void {
@@ -313,21 +322,24 @@ export class DiscordTransport implements Transport {
 
 	/**
 	 * The inference turn is over: typing stops before delivery work (voice synthesis), for
-	 * text and voice alike. The turn's claim is spent exactly once — the reply's own send
-	 * skips its decrement, so a second queued run keeps typing until its own turn ends.
+	 * text and voice alike. The turn leaves a claim; the reply's own send consumes it instead
+	 * of decrementing — so a second queued run keeps typing until its own turn ends, and a
+	 * message arriving between this turn's end and its reply keeps its own indicator.
 	 */
 	endTyping(chatId: string): void {
-		const state = this.typing.get(chatId);
-		if (state) state.answered = true;
+		const queue = this.claims.get(chatId);
+		if (queue) queue.push(Date.now() + CLAIM_TTL_MS);
+		else this.claims.set(chatId, [Date.now() + CLAIM_TTL_MS]);
 		this.typingDone(chatId);
 	}
 
 	private consumeTyping(chatId: string): void {
-		const state = this.typing.get(chatId);
-		if (state?.answered) {
-			state.answered = false;
-			return;
+		const queue = this.claims.get(chatId);
+		while (queue?.length) {
+			// Shift past stale claims (their turns were given up on); consume the first live one.
+			if (queue.shift()! > Date.now()) return;
 		}
+		if (queue && queue.length === 0) this.claims.delete(chatId);
 		this.typingDone(chatId);
 	}
 }

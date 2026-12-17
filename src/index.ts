@@ -46,6 +46,26 @@ async function createTransport(): Promise<Transport> {
 }
 
 async function main(): Promise<void> {
+	// Signals work from the first line. Before the graceful stop exists (anything up to the
+	// agent being open) they exit at once — nothing durable is owed during boot, and a hang
+	// here (the memory catch-up can take minutes) must never eat a Ctrl+C. Afterwards they
+	// run the graceful stop; a second signal still exits without waiting.
+	let closing = false;
+	let live: ((reason: string) => Promise<void>) | undefined;
+	const exitNow = (signal: string): void => {
+		console.log(`\n${signal} again: exiting without waiting; interrupted work resumes on the next start`);
+		process.exit(130);
+	};
+	const onSignal = (signal: string): void => {
+		if (live === undefined) {
+			console.log(`\n${signal} during boot: exiting at once; interrupted work resumes on the next start`);
+			process.exit(130);
+		}
+		void (closing ? exitNow(signal) : live(signal));
+	};
+	process.on("SIGINT", () => onSignal("SIGINT"));
+	process.on("SIGTERM", () => onSignal("SIGTERM"));
+
 	const model = resolveModelSpec();
 	const compactor = resolveCompactorSpec(model);
 	console.log(`profile "${PROFILE}" — model ${model.provider}/${model.modelId}, compactor ${compactor.provider}/${compactor.modelId}`);
@@ -153,7 +173,6 @@ async function main(): Promise<void> {
 		}
 	}
 
-	let closing = false;
 	const shutdown = async (reason: string): Promise<void> => {
 		closing = true;
 		console.log(`\n${reason}: stopping transport, waiting for in-flight work…`);
@@ -164,13 +183,7 @@ async function main(): Promise<void> {
 		lock.release();
 		process.exit(0);
 	};
-	// A second signal doesn't wait. Anything it interrupts is durable: the run resumes on the next start.
-	const exitNow = (signal: string): void => {
-		console.log(`\n${signal} again: exiting without waiting; interrupted work resumes on the next start`);
-		process.exit(130);
-	};
-	process.on("SIGINT", () => void (closing ? exitNow("SIGINT") : shutdown("SIGINT")));
-	process.on("SIGTERM", () => void (closing ? exitNow("SIGTERM") : shutdown("SIGTERM")));
+	live = shutdown; // from here on — the agent exists — signals run the graceful stop
 
 	await transport.start(handleMessage, () => void (closing ? undefined : shutdown("EOF")));
 	forwarder.start(); // catch-up sweep now, then one every 10 s for answers that settle with nobody waiting

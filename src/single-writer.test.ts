@@ -105,3 +105,25 @@ test("the holder notices when its lock path is taken over, and reports it exactl
 	lock.release(); // must not throw even after the watchdog fired
 	impostor.close();
 });
+
+test("the watchdog ignores an inconclusive probe — a holder that answers nothing is not loss", { timeout: 5_000 }, async () => {
+	const lockPath = tmpLockPath();
+	const lost: string[] = [];
+	const lock = await acquireProfileLock(lockPath, { checkMs: 20, onLost: (note) => lost.push(note) });
+	// A server that accepts connections but never speaks: the probe resolves "unknown holder".
+	// Client and server share the process, so an event-loop stall can produce the same answer —
+	// a healthy holder must wait, unlike a boot, which refuses on unknown.
+	fs.rmSync(lockPath, { force: true }); // free the path, as the takeover race does
+	const mute = net.createServer((socket) => socket.end());
+	await new Promise<void>((resolve, reject) => {
+		mute.once("error", reject);
+		mute.listen(lockPath, () => {
+			mute.off("error", reject);
+			resolve();
+		});
+	});
+	await sleep(200);
+	assert.deepEqual(lost, [], "an unreadable identity is inconclusive, not loss");
+	mute.close();
+	lock.release();
+});

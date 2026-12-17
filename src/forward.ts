@@ -103,44 +103,56 @@ export class Forwarder {
 
 	private async run(): Promise<void> {
 		try {
-			for (const input of await this.opts.inputsSince(this.cursor)) {
-				// Runs are sequential: a queued or placed input's answer — and every later
-				// submission's — is still owed, so the sweep stops here and tries again later.
-				if (input.status === "queued" || input.status === "placed") return;
-				const chatId = chatIdOf(input.requestId, this.opts.transport.name);
-				try {
-					if (!chatId) {
-						console.warn(`[delivery] submission ${input.id} names no chat on "${this.opts.transport.name}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`);
-					} else if (input.status === "done") {
-						const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
-						await deliverReply(this.opts.transport, this.opts.tts, chatId, text);
-					} else {
-						// The chat gets plain words: a string detail is the provider's own message and
-						// rides along; an object detail is raw provider JSON — logged, not bubbled.
-						if (typeof input.detail === "string" && input.detail) {
-							await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason} (${input.detail})`);
+			for (;;) {
+				// One pass fetches the journal once, and delivering a reply (voice synthesis takes
+				// seconds) can outlast an input's settle — so loop until a pass owes nothing new,
+				// which also covers a sweep call that joined an in-flight pass mid-delivery.
+				const before = this.cursor;
+				let stopped = false;
+				for (const input of await this.opts.inputsSince(this.cursor)) {
+					// Runs are sequential: a queued or placed input's answer — and every later
+					// submission's — is still owed, so the sweep stops here and tries again later.
+					if (input.status === "queued" || input.status === "placed") {
+						stopped = true;
+						break;
+					}
+					const chatId = chatIdOf(input.requestId, this.opts.transport.name);
+					try {
+						if (!chatId) {
+							console.warn(`[delivery] submission ${input.id} names no chat on "${this.opts.transport.name}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`);
+						} else if (input.status === "done") {
+							const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
+							await deliverReply(this.opts.transport, this.opts.tts, chatId, text);
 						} else {
-							if (input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
-							await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason}`);
+							// The chat gets plain words: a string detail is the provider's own message and
+							// rides along; an object detail is raw provider JSON — logged, not bubbled.
+							if (typeof input.detail === "string" && input.detail) {
+								await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason} (${input.detail})`);
+							} else {
+								if (input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
+								await this.opts.transport.send(chatId, `run ended without an answer: ${input.reason}`);
+							}
 						}
+					} catch (error) {
+						const why = error instanceof Error ? error.message : String(error);
+						const count = (this.failures.get(input.id) ?? 0) + 1;
+						this.failures.set(input.id, count);
+						if (count < GIVE_UP_AFTER_SWEEPS) {
+							// Probably transient (transport down, TTS gone): stop here — the cursor still
+							// names the last delivered reply, and the next sweep retries the same reply.
+							console.error(`[delivery] submission ${input.id} failed to deliver (${count}/${GIVE_UP_AFTER_SWEEPS}), retrying on the next sweep: ${why}`);
+							stopped = true;
+							break;
+						}
+						// Permanent (a deleted channel, the bot kicked from the guild): skipping this one
+						// unblocks every later chat; at-least-once loses to never-delivering at all.
+						console.error(`[delivery] giving up on submission ${input.id} → chat ${chatId} after ${count} failed sweeps: ${why} — later replies are no longer blocked by it`);
 					}
-				} catch (error) {
-					const why = error instanceof Error ? error.message : String(error);
-					const count = (this.failures.get(input.id) ?? 0) + 1;
-					this.failures.set(input.id, count);
-					if (count < GIVE_UP_AFTER_SWEEPS) {
-						// Probably transient (transport down, TTS gone): stop here — the cursor still
-						// names the last delivered reply, and the next sweep retries the same reply.
-						console.error(`[delivery] submission ${input.id} failed to deliver (${count}/${GIVE_UP_AFTER_SWEEPS}), retrying on the next sweep: ${why}`);
-						return;
-					}
-					// Permanent (a deleted channel, the bot kicked from the guild): skipping this one
-					// unblocks every later chat; at-least-once loses to never-delivering at all.
-					console.error(`[delivery] giving up on submission ${input.id} → chat ${chatId} after ${count} failed sweeps: ${why} — later replies are no longer blocked by it`);
+					this.failures.delete(input.id);
+					this.cursor = input.id;
+					await this.save();
 				}
-				this.failures.delete(input.id);
-				this.cursor = input.id;
-				await this.save();
+				if (stopped || this.cursor === before) return;
 			}
 		} catch (error) {
 			// The scan itself failed (database, disk): nothing was delivered; retry whole next sweep.

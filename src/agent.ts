@@ -306,9 +306,12 @@ export class Agent {
 	 * Re-check the .private sentinel and, when it moved, flip the model pair. The handler runs
 	 * this before every turn. The swap is **drain-then-swap**: pending summary builds finish
 	 * under the old compactor (bounded by the settle window — a wedged old provider degrades to
-	 * a bounded wait) before the new era applies, so no pending message is ever summarized by
-	 * the other provider. A flip that cannot resolve (a variable unset, a model retired) fails
-	 * the turn with the boot-style reason and the old pair keeps serving.
+	 * a bounded wait), then the in-flight run is awaited under the same bound, so the configure
+	 * lands between runs and queued messages keep the era they were sent in. Past the bound, a
+	 * run can still be reconfigured mid-flight, and pi-durable batches queued inputs into the
+	 * next run — the residual window is documented, not eliminated. A flip that cannot resolve
+	 * (a variable unset, a model retired) fails the turn with the boot-style reason and the old
+	 * pair keeps serving.
 	 */
 	async applyModelPair(): Promise<void> {
 		const model = resolveModelSpec();
@@ -323,11 +326,17 @@ export class Agent {
 		}
 		const vars = privateMode() ? { model: "MODEL_PRIVATE", compactor: "COMPACTOR_PRIVATE" } : { model: "MODEL", compactor: "COMPACTOR_MODEL" };
 		const { compactor } = resolvePair(this.models, model, compactorSpec, vars);
-		// Drain what the old era still owes before the era changes (bounded — see the doc above).
-		await Promise.race([this.memory.settle().catch(() => {}), sleep(this.settleMs)]);
+		// Drain what the old era still owes before the era changes (bounded — see the doc above):
+		// first pending summary builds under the old compactor, then the in-flight run, so the
+		// configure lands between runs and queued messages keep the era they were sent in — up
+		// to the same bound, after which a run can still be reconfigured mid-flight (residual,
+		// documented).
+		const deadline = Date.now() + this.settleMs;
+		await Promise.race([this.memory.settle().catch(() => {}), sleep(Math.max(0, deadline - Date.now()))]);
+		await Promise.race([this.harness.waitForIdle(ctx).catch(() => {}), sleep(Math.max(0, deadline - Date.now()))]);
 		this.pair = { model, compactor: compactorSpec };
 		this.active.compactor = compactor;
-		// configure is its own committed change; runs are sequential and the next one has not started.
+		// configure is its own committed change; the drain above lands it between runs whenever the bound allows.
 		await this.root.configure({ model }, ctx);
 		console.log(`privacy flip: model ${model.provider}/${model.modelId}, compactor ${compactorSpec.provider}/${compactorSpec.modelId}`);
 	}

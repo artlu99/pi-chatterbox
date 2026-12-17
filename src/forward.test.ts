@@ -272,6 +272,27 @@ test("open: a corrupt cursor file is an error, not a silent re-delivery of every
 	);
 });
 
+test("sweep: a pass re-checks the journal, so a reply that settles mid-pass is not delayed a tick", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "forward-"));
+	const { transport, sent } = fakeTransport();
+	const inputs: DeliveryInput[] = [{ id: 1, requestId: "discord:55:9", status: "done", answerId: 100 }];
+	const forwarder = await Forwarder.open({
+		inputsSince: async (since) => inputs.filter((i) => i.id > since),
+		entryText: async (id) => {
+			// The second answer settles while the first is being delivered — exactly the window a
+			// handler-triggered sweep call can land in when it joins an in-flight pass.
+			inputs.push({ id: 2, requestId: "discord:55:10", status: "done", answerId: 101 });
+			return `answer-${id}`;
+		},
+		transport,
+		tts,
+		cursorFile: seed(dir),
+	});
+	await forwarder.sweep();
+	assert.deepEqual(sent.map((s) => s.kind), ["voice", "voice"], "both in the one sweep call");
+	assert.equal(JSON.parse(readFileSync(join(dir, "delivery-cursor.json"), "utf8")).lastDelivered, 2);
+});
+
 test("sweep: concurrent calls share one pass — a reply is never delivered twice", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "forward-"));
 	const { transport, sent } = fakeTransport();
@@ -288,6 +309,6 @@ test("sweep: concurrent calls share one pass — a reply is never delivered twic
 		cursorFile: seed(dir),
 	});
 	await Promise.all([forwarder.sweep(), forwarder.sweep(), forwarder.sweep()]);
-	assert.equal(calls, 1); // one scan, one delivery pass
+	assert.equal(calls, 2); // the pass scans once, then re-checks once and finds nothing new
 	assert.equal(sent.length, 1);
 });

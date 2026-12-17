@@ -77,6 +77,12 @@ export async function acquireProfileLock(lockPath: string, options: ProfileLockO
 				watchdog = setInterval(() => {
 					void probe(lockPath).then((holder) => {
 						if (holder?.pid === process.pid) return;
+						// An identity we could not read is inconclusive here, not loss: client and
+						// server share this process, so an event-loop stall can beat the probe's
+						// socket data to its timeout. A boot refuses on unknown — the safe side —
+						// but a healthy holder must not exit on one; only a vanished path or a
+						// foreign pid proves loss.
+						if (holder !== null && holder.pid === undefined) return;
 						clearInterval(watchdog);
 						const note = holder?.pid !== undefined ? `pid ${holder.pid} owns ${lockPath} now` : `${lockPath} no longer answers`;
 						if (options.onLost) {

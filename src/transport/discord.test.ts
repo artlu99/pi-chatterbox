@@ -364,6 +364,40 @@ test("transport: a voice turn ends the typing indicator before the voice file is
 	}
 });
 
+test("transport: a message arriving between a turn's end and its reply keeps its own typing indicator", async () => {
+	const client = new FakeClient();
+	const transport = new DiscordTransport({ token: "t", allowedUserIds: [OWNER], client: client as unknown as Client, typingIntervalMs: 5 });
+	// Turn 1 ends typing, then stalls before its reply (as the sweep does while synthesizing
+	// voice). Message 2 arrives in that gap and must keep typing through reply 1's send.
+	const firstTurnEnded = Promise.withResolvers<void>();
+	await transport.start(async (msg) => {
+		if (msg.text === "first") {
+			transport.endTyping!(msg.chatId);
+			await firstTurnEnded.promise;
+			await transport.send(msg.chatId, "reply 1");
+		}
+	});
+	try {
+		client.emit("messageCreate", message({ id: "m1", content: "first", channel: client.channel("dm-1") }));
+		await sleep(20);
+		client.emit("messageCreate", message({ id: "m2", content: "second", channel: client.channel("dm-1") }));
+		await sleep(20);
+		const during = client.typingCalls["dm-1"] ?? 0;
+		firstTurnEnded.resolve();
+		await sleep(10);
+		assert.deepEqual(client.sent.map((p) => p.content), ["reply 1"], "reply 1 is out");
+		await sleep(20);
+		assert.ok((client.typingCalls["dm-1"] ?? 0) > during, "the second message's typing survived the first reply's send");
+		transport.endTyping!("dm-1"); // the second turn ends
+		await sleep(20);
+		const atEnd = client.typingCalls["dm-1"];
+		await sleep(40);
+		assert.equal(client.typingCalls["dm-1"], atEnd, "and its own end stops the indicator");
+	} finally {
+		await transport.stop(); // on a failed assertion too: the typing timer would keep the test process alive
+	}
+});
+
 test("transport: stop() closes the gateway and nothing is delivered after it", async () => {
 	const h = harness();
 	await h.start();
