@@ -12,6 +12,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { getAddress, verifyMessage, verifyTypedData } from "ethers";
 import { WebSocketServer, type WebSocket } from "ws";
 
 export const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -650,6 +652,233 @@ export class FakeVenice {
 			chunk({}, "stop"),
 			"data: [DONE]\n\n",
 		].join("");
+	}
+}
+
+const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
+interface Accept {
+	scheme: string;
+	network: string;
+	asset: string;
+	payTo: string;
+	amount: string;
+	maxAmountRequired: string;
+	resource: string;
+	description?: string;
+	mimeType: string;
+	maxTimeoutSeconds: number;
+	extra: { assetTransferMethod: string; name: string; version: string };
+}
+
+/**
+ * Fake imgnAI Katana: the same front doors in Katana's dialect — `/v1/chat/completions` behind an
+ * API-key Bearer or an imgnAI-format `X-Sign-In-With-X` proof (another format gets the real 401),
+ * non-streaming on the wallet (a stream gets the real 400), the flat balance body, and a top-up
+ * that takes `{"amount_usdc"}` and an x402 v2 `PAYMENT-SIGNATURE`, checked the way Katana says it
+ * checks one: the envelope's `accepted` is the challenge's Base entry verbatim, and the signature
+ * recovers the payer over the EIP-3009 authorization. The statuses and bodies are what
+ * kat.imgnai.com answered anonymous calls on 2026-12-18.
+ */
+export class FakeImgn {
+	readonly server: Server;
+	readonly port!: number;
+	/** USD on the wallet's on-site balance — starts broke on purpose, so the wallet scenario lives off the top-up dance. */
+	balanceUsd = 0;
+	/** What a chat call reserves before it runs: Katana's floor, 10 credits. */
+	reserveUsd = 0.052;
+	/** The reply text for a served chat turn. */
+	chatReply = () => "IMGNAI-REPLY";
+	/** Every chat request: which front door it used, and the parsed body. */
+	readonly chatRequests: Array<{ authorization: string | undefined; siwx: string | undefined; body: Record<string, unknown> }> = [];
+	/** The wallet proofs of wallet-authenticated attempts, in arrival order (freshness = unequal). */
+	readonly siwxHeaders: string[] = [];
+	/** Every top-up request's body, discovery and paid retry alike. */
+	readonly topUpBodies: string[] = [];
+	/** The payment headers of top-ups the fake accepted. */
+	readonly payments: string[] = [];
+	/** Balance-route addresses requested. */
+	readonly balanceFetches: string[] = [];
+
+	constructor() {
+		this.server = createServer((req, res) =>
+			void this.handle(req, res).catch((error: unknown) => json(res, 500, { detail: `the fake imgnAI broke: ${String(error)}` })),
+		);
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+
+	/** The Base entry a challenge for `usd` carries; `describe` adds the one field the 402 body has over the header. */
+	quote(usd: number, describe = false): Accept {
+		const amount = String(Math.round(usd * 1e6));
+		return {
+			scheme: "exact",
+			network: "eip155:8453",
+			asset: USDC_BASE,
+			payTo: "0xE2e0000000000000000000000000000000000002",
+			amount,
+			maxAmountRequired: amount,
+			resource: "imgnai-api-request",
+			...(describe ? { description: "via Base USDC" } : {}),
+			mimeType: "application/json",
+			maxTimeoutSeconds: 3600,
+			extra: { assetTransferMethod: "eip3009", name: "USD Coin", version: "2" },
+		};
+	}
+
+	/** A 402: the requirements in the body, and in `PAYMENT-REQUIRED` without the descriptions. */
+	private challenge(res: ServerResponse, usd: number, url: string): void {
+		const resource = { url, description: "Pay Katana", mimeType: "application/json" };
+		const requirements = { x402Version: 2, resource, accepts: [this.quote(usd)], maxTimeoutSeconds: 3600, resourceUrl: url };
+		res.writeHead(402, {
+			"content-type": "application/json",
+			"PAYMENT-REQUIRED": Buffer.from(JSON.stringify(requirements)).toString("base64"),
+		});
+		res.end(JSON.stringify({ ...requirements, error: "Payment required before Katana will start processing this request.", accepts: [this.quote(usd, true)] }));
+	}
+
+	/** Katana's check of a wallet proof: the message names the network and the wallet, and the signature recovers that wallet. */
+	private walletOf(proof: string | undefined): string | undefined {
+		try {
+			const { address, message, signature } = JSON.parse(Buffer.from(proof ?? "", "base64").toString("utf8")) as {
+				address?: string;
+				message?: string;
+				signature?: string;
+			};
+			if (!address || !signature || !message?.includes("Network: eip155:8453") || !message.includes(`Wallet: ${address}`)) return undefined;
+			return getAddress(verifyMessage(message, signature)) === getAddress(address) ? getAddress(address) : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/** Katana's rule for a paid retry: x402 v2, the challenge's entry copied verbatim, the quoted amount and payee, and a signature that recovers the payer. */
+	private pays(payment: string, accept: Accept): string | undefined {
+		try {
+			const envelope = JSON.parse(Buffer.from(payment, "base64").toString("utf8"));
+			const authorization = envelope.payload.authorization;
+			if (envelope.x402Version !== 2 || !isDeepStrictEqual(envelope.accepted, accept)) return undefined;
+			if (authorization.to !== accept.payTo || authorization.value !== accept.amount || authorization.validBefore * 1000 < Date.now()) {
+				return undefined;
+			}
+			// EIP-3009, spelled out here rather than imported, so the fake judges the client's signature on its own.
+			const recovered = verifyTypedData(
+				{ name: accept.extra.name, version: accept.extra.version, chainId: 8453, verifyingContract: accept.asset },
+				{
+					TransferWithAuthorization: [
+						{ name: "from", type: "address" },
+						{ name: "to", type: "address" },
+						{ name: "value", type: "uint256" },
+						{ name: "validAfter", type: "uint256" },
+						{ name: "validBefore", type: "uint256" },
+						{ name: "nonce", type: "bytes32" },
+					],
+				},
+				authorization,
+				envelope.payload.signature,
+			);
+			return recovered === getAddress(authorization.from) ? recovered : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const path = new URL(req.url ?? "/", "http://localhost").pathname;
+		const raw = (await readBody(req)).toString("utf8");
+		const url = `http://127.0.0.1:${this.port}${path}`;
+		const proof = req.headers["x-sign-in-with-x"] as string | undefined;
+		if (req.method === "POST" && path === "/v1/chat/completions") {
+			const body = JSON.parse(raw || "{}") as Record<string, unknown>;
+			this.chatRequests.push({ authorization: req.headers.authorization, siwx: proof, body });
+			// Key mode streams. The wallet must not — and must prove itself first.
+			if (req.headers.authorization) return this.serve(res, this.sse());
+			if (!this.walletOf(proof)) return json(res, 401, { detail: "X-Sign-In-With-X message must include the network." });
+			this.siwxHeaders.push(proof!);
+			if (body.stream === true) {
+				return json(res, 400, {
+					error: {
+						message: "Streaming text responses are not supported for x402 prepaid calls yet. Send stream=false or omit stream.",
+						type: "invalid_request_error",
+						code: "x402_streaming_not_supported",
+					},
+				});
+			}
+			if (this.balanceUsd < this.reserveUsd) return this.challenge(res, this.reserveUsd, url);
+			this.balanceUsd -= 0.01;
+			return this.serve(res, JSON.stringify(this.completion()));
+		}
+		if (req.method === "GET" && path.startsWith("/v1/x402/balance/")) {
+			if (!this.walletOf(proof)) return json(res, 401, { detail: "X-Sign-In-With-X message must include the network." });
+			this.balanceFetches.push(path);
+			const decimal = this.balanceUsd.toFixed(6);
+			return json(res, 200, {
+				wallet_address: path.slice("/v1/x402/balance/".length),
+				network: "eip155:8453",
+				asset: USDC_BASE,
+				balance_amount: String(Math.round(this.balanceUsd * 1e6)),
+				balance_usdc: decimal,
+				balance_decimal: decimal,
+				currency: "USDC",
+				decimals: 6,
+			});
+		}
+		if (req.method === "POST" && path === "/v1/x402/top-up") {
+			this.topUpBodies.push(raw);
+			// No body asks for $1, as the live discovery call does.
+			const usd = Number((JSON.parse(raw || '{"amount_usdc":"1.00"}') as { amount_usdc: string }).amount_usdc);
+			const payment = (req.headers["payment-signature"] ?? req.headers["x-402-payment"]) as string | undefined;
+			if (!payment) return this.challenge(res, usd, url);
+			const payer = this.pays(payment, this.quote(usd));
+			if (!payer) return json(res, 402, { detail: "The x402 payment did not match the requirements." });
+			this.payments.push(payment);
+			this.balanceUsd += usd;
+			const decimal = usd.toFixed(6);
+			return json(res, 200, {
+				wallet_address: getAddress(JSON.parse(Buffer.from(payment, "base64").toString("utf8")).payload.authorization.from),
+				network: "eip155:8453",
+				asset: USDC_BASE,
+				currency: "USDC",
+				decimals: 6,
+				credited_decimal: decimal,
+				paid_decimal: decimal,
+				balance_decimal: this.balanceUsd.toFixed(6),
+			});
+		}
+		json(res, 404, { detail: `e2e fake imgnAI has no route for ${req.method} ${path}` });
+	}
+
+	/** A non-streaming completion, as the wallet front door answers; the balance the call left is in `usage.imgnai`. */
+	private completion() {
+		return {
+			id: "chatcmpl-e2e",
+			object: "chat.completion",
+			created: 1,
+			model: "glm-4-7-flash",
+			choices: [{ index: 0, message: { role: "assistant", content: this.chatReply(), reasoning_content: "canned imgnAI reasoning" }, finish_reason: "stop" }],
+			usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8, imgnai: { wallet_balance_after_decimal: this.balanceUsd.toFixed(6) } },
+		};
+	}
+
+	/** OpenAI-style SSE for the key front door: a reasoning delta, the text delta, the stop. */
+	private sse(): string {
+		const chunk = (delta: unknown, finish_reason: string | null) =>
+			`data: ${JSON.stringify({ id: "chatcmpl-e2e", object: "chat.completion.chunk", created: 1, model: "glm-4-7-flash", choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+		return [chunk({ reasoning_content: "canned imgnAI reasoning" }, null), chunk({ content: this.chatReply() }, null), chunk({}, "stop"), "data: [DONE]\n\n"].join("");
+	}
+
+	private serve(res: ServerResponse, body: string): void {
+		res.writeHead(200, { "content-type": body.startsWith("data: ") ? "text/event-stream" : "application/json" });
+		res.end(body);
 	}
 }
 
