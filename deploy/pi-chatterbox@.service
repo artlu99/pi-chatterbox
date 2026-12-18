@@ -3,6 +3,7 @@
 # directory name under /data/home: a checkout at /data/home/mybot runs as
 #
 #   sudo cp deploy/pi-chatterbox@.service /etc/systemd/system/
+#   sudo sed -i "s/^User=.*/User=$(id -un)/" /etc/systemd/system/pi-chatterbox@.service
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now pi-chatterbox@mybot
 #
@@ -19,7 +20,7 @@ After=network-online.target pocket-tts.service
 Wants=network-online.target pocket-tts.service
 
 [Service]
-User=YOUR_USER
+User=REPLACE_WITH_YOUR_USER
 WorkingDirectory=/data/home/%i
 Environment=HOME=/data/home
 # persona/ROLE.md restarts this unit by name, so an instance restarts only

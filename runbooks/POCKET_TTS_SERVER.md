@@ -65,14 +65,14 @@ survives a stop). If the command prints usage, the cache is warm.
 ## 3. The systemd unit
 
 ```bash
-sudo tee /etc/systemd/system/pocket-tts.service > /dev/null <<'EOF'
+sudo tee /etc/systemd/system/pocket-tts.service > /dev/null <<EOF
 [Unit]
 Description=PocketTTS voice service (localhost TTS for pi-chatterbox voice replies)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=YOUR_USER
+User=$(id -un)
 Environment=HOME=/data/home
 ExecStart=/usr/local/bin/uvx --index https://download.pytorch.org/whl/cpu pocket-tts serve --host 127.0.0.1 --port 8000
 Restart=on-failure
