@@ -4,11 +4,34 @@
  * to the handler, which puts the text on every channel that can hold a live message (`LiveReply`).
  * The model is not told any of this.
  */
+import type { InboundMessage, LiveReply, Transport } from "./transport/types.js";
 
 /** The part of `pi.live` the trace reads: the response being generated, and the tool calls of the round in progress. */
 export interface RunLive {
 	generation?: { message?: { content?: unknown } };
 	tools?: Array<{ name: string; status: string }>;
+}
+
+/**
+ * A live message on every channel that can hold one, where this message's reply will land: the chat
+ * it was asked in, quoting the message, and each other channel's mirror, without a quote.
+ * Best-effort — a channel that cannot show a run answers null, and a failure to open one is logged
+ * and left out.
+ */
+export async function liveReplies(transports: readonly Transport[], origin: Transport, msg: InboundMessage): Promise<LiveReply[]> {
+	const targets: Array<[Transport, string, string | undefined]> = [[origin, msg.chatId, msg.messageId]];
+	for (const transport of transports) if (transport !== origin && transport.mirrorChatId) targets.push([transport, transport.mirrorChatId, undefined]);
+	const lives = await Promise.all(
+		targets.map(async ([transport, chatId, replyTo]) => {
+			try {
+				return (await transport.liveReply?.(chatId, replyTo)) ?? null;
+			} catch (error) {
+				console.error(`[trace] ${transport.name}: the run will not be shown live here: ${error instanceof Error ? error.message : error}`);
+				return null;
+			}
+		}),
+	);
+	return lives.filter((live): live is LiveReply => live !== null);
 }
 
 /** What a caller wants to know of a run while it is on, and when it settles (`Agent.ask`). */

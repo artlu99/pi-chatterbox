@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { THINKING_TAIL, Trace, tail } from "./trace.js";
+import { liveReplies, THINKING_TAIL, Trace, tail } from "./trace.js";
+import type { LiveReply, Transport } from "./transport/types.js";
 
 /** A commit of `pi.live` as the handler sees it: the response being generated, and the round's tool calls. */
 const live = (blocks?: unknown[], tools?: Array<{ name: string; status: string }>) => ({ ...(blocks ? { generation: { attempt: 1, message: { content: blocks } } } : {}), ...(tools ? { tools } : {}) });
@@ -39,4 +40,36 @@ test("tail: keeps the end of a text, whole characters, cut at a line where the c
 	// A cut may open on the low half of a surrogate pair (an odd limit does); that half is dropped, never shown broken.
 	const emoji = "😀";
 	assert.equal(tail(emoji.repeat(1600), 1501), emoji.repeat(750), "whole characters only");
+});
+
+test("liveReplies: opens a live message where the reply will land — the chat asked in, quoting the message, and each other channel's mirror, without one", async () => {
+	const asked: Array<[string, string, string | undefined]> = []; // channel, chat, the message it quotes
+	const live = (): LiveReply => ({ show() {}, settled() {}, drop() {} });
+	const apron = {
+		name: "apron",
+		mirrorChatId: "general",
+		liveReply: async (chatId: string, replyTo?: string) => (asked.push(["apron", chatId, replyTo]), live()),
+	} as unknown as Transport;
+	const discord = { name: "discord", mirrorChatId: "chan-1" } as unknown as Transport; // nothing in it can hold a live message
+	const cli = { name: "cli" } as unknown as Transport;
+	const broken = {
+		name: "broken",
+		mirrorChatId: "nowhere",
+		liveReply: async () => {
+			throw new Error("no live text today");
+		},
+	} as unknown as Transport;
+	const message = (chatId: string, messageId: string) => ({ chatId, messageId, text: "hello" });
+
+	// Asked on Discord: Apron mirrors the reply, so Apron shows the run — in its mirror room, quoting nothing.
+	assert.equal((await liveReplies([discord, apron, broken], discord, message("chan-1", "m1"))).length, 1, "one live message; a channel that cannot open one is left out, and never fatal");
+	assert.deepEqual(asked, [["apron", "general", undefined]]);
+	// Asked on Apron: its own room, quoting the message. Discord is not asked, having nothing to hold one.
+	asked.length = 0;
+	await liveReplies([discord, apron], apron, message("general", "m2"));
+	assert.deepEqual(asked, [["apron", "general", "m2"]]);
+	// A channel that mirrors nothing gets no live message for another channel's message.
+	asked.length = 0;
+	await liveReplies([cli, apron], cli, message("dm", "m3"));
+	assert.deepEqual(asked, [["apron", "general", undefined]]);
 });

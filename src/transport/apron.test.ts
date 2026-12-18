@@ -311,12 +311,22 @@ test("transport: an allowed message reaches the handler, and the reply is a Mark
 	await h.transport.stop();
 });
 
-test("transport: the agent's own token never reaches a room", async () => {
-	const h = harness();
-	await h.start();
-	await h.transport.send("general", "my token is secret-token, honestly");
-	assert.deepEqual(h.server.sockets[0]!.requests("message")[0]!.params?.body, { text: "my token is [redacted], honestly", format: "markdown" });
-	await h.transport.stop();
+test("transport: the agent's own token never reaches a room — nor the other channel's, which its shell can read from .env", async () => {
+	const saved = process.env.DISCORD_BOT_TOKEN;
+	process.env.DISCORD_BOT_TOKEN = "discord-token-xyz";
+	try {
+		const h = harness();
+		await h.start();
+		await h.transport.send("general", "my token is secret-token, honestly, and theirs is discord-token-xyz");
+		assert.deepEqual(h.server.sockets[0]!.requests("message")[0]!.params?.body, {
+			text: "my token is [redacted], honestly, and theirs is [redacted]",
+			format: "markdown",
+		});
+		await h.transport.stop();
+	} finally {
+		if (saved === undefined) delete process.env.DISCORD_BOT_TOKEN;
+		else process.env.DISCORD_BOT_TOKEN = saved;
+	}
 });
 
 test("missed: says so when the server no longer keeps history back to the cursor, instead of answering as if nothing were missing", async () => {

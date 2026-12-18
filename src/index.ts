@@ -8,7 +8,7 @@ import { Forwarder } from "./forward.js";
 import { ReplayCursor, planReplay } from "./replay.js";
 import { Notes } from "./notes.js";
 import { Persona } from "./persona.js";
-import { Trace } from "./trace.js";
+import { liveReplies, Trace } from "./trace.js";
 import type { InboundMessage, LiveReply, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
 import { acquireProfileLock } from "./single-writer.js";
@@ -35,6 +35,12 @@ const SUMMARY_RETRY_MS = 60_000;
 const READY_TIMEOUT_MS = 300_000;
 /** The `search` tool over original messages is core to a memory-first agent: always on. */
 const SEARCH = true;
+/**
+ * How long a turn's start waits for its live messages to open. They are a nicety: a slow channel
+ * must not hold the reply back, so the turn starts without them, and one that opens late is dropped.
+ */
+const LIVE_OPEN_MS = 3_000;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One transport per named channel, built in parallel: a bad configuration on any fails before the database opens. */
 async function createTransports(): Promise<Transport[]> {
@@ -153,24 +159,6 @@ async function main(): Promise<void> {
 	// What a channel wants the agent to know without answering — a reaction to its own message — is told
 	// in front of the agent's next turn in that chat, and held only until then (src/notes.ts).
 	const notes = new Notes();
-	// A live message on every channel that can hold one, where this message's reply will land: the
-	// chat it was asked in, and each other channel's mirror. Best-effort — a channel that cannot
-	// show a run now answers null, and a failure to open one never costs the turn (src/trace.ts).
-	const liveReplies = async (origin: Transport, msg: InboundMessage): Promise<LiveReply[]> => {
-		const targets: Array<[Transport, string, string | undefined]> = [[origin, msg.chatId, msg.messageId]];
-		for (const transport of transports) if (transport !== origin && transport.mirrorChatId) targets.push([transport, transport.mirrorChatId, undefined]);
-		const lives = await Promise.all(
-			targets.map(async ([transport, chatId, replyTo]) => {
-				try {
-					return (await transport.liveReply?.(chatId, replyTo)) ?? null;
-				} catch (error) {
-					console.error(`[trace] ${transport.name}: the run will not be shown live here: ${error instanceof Error ? error.message : error}`);
-					return null;
-				}
-			}),
-		);
-		return lives.filter((live): live is LiveReply => live !== null);
-	};
 	const handleMessage = (transport: Transport, msg: InboundMessage, taken?: () => void): Promise<void> => {
 		// Never rejects: a failure to reply is logged, not a fatal unhandled rejection.
 		const done: Promise<void> = handle(transport, msg, taken)
@@ -209,8 +197,12 @@ async function main(): Promise<void> {
 			// turn is about to be journaled, so a turn that never starts loses no note.
 			const text = notes.into(transport, msg);
 			console.log(`[${transport.name}/${msg.chatId}] ${who}${text}`);
-			// Where the reply will land, a channel that can hold a live message shows the run while it is made.
-			lives.push(...(await liveReplies(transport, msg)));
+			// Where the reply will land, a channel that can hold a live message shows the run while it is made (src/trace.ts) —
+			// but the turn waits no longer than LIVE_OPEN_MS for them to open, and one that opens after that is dropped.
+			const opening = liveReplies(transports, transport, msg);
+			const opened = await Promise.race([opening, sleep(LIVE_OPEN_MS).then(() => null)]);
+			if (opened) lives.push(...opened);
+			else void opening.then((late) => void late.forEach((live) => live.drop()), () => {});
 			const trace = new Trace();
 			await agent.ask(
 				text,
@@ -243,9 +235,13 @@ async function main(): Promise<void> {
 			// the log line above.
 			const message = err instanceof Error ? err.message : String(err);
 			const short = message.length > 300 ? `${message.slice(0, 300).trimEnd()} …` : message;
-			await transport.send(msg.chatId, `error: ${short}`);
-			// No reply will settle the run's live messages now: this channel's took the error, a mirror's is dropped.
-			for (const live of lives) live.drop();
+			// No reply will settle the run's live messages now: this channel's takes the error, a mirror's is dropped —
+			// dropped even when the error itself cannot be sent.
+			try {
+				await transport.send(msg.chatId, `error: ${short}`);
+			} finally {
+				for (const live of lives) live.drop();
+			}
 		}
 	}
 

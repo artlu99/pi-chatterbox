@@ -358,7 +358,13 @@ export class Agent {
 	async ask(text: string, requestId: string, admitted?: () => void | Promise<void>, view?: RunView): Promise<string> {
 		const submission = await this.root.submit({ type: "input", content: text, requestId }, ctx);
 		await admitted?.();
-		const watch = view && (await this.root.watch(ctx));
+		// The watch is a nicety: one that cannot be opened costs the live messages the run, never the run itself.
+		const watch = view
+			? await this.root.watch(ctx).catch((error: unknown) => {
+					console.error("[trace] the run cannot be watched, so it will not be shown live:", error instanceof Error ? error.message : error);
+					return undefined;
+				})
+			: undefined;
 		const show = (docs: Readonly<Record<string, unknown>>): void => view?.live(docs["pi.live"] as RunLive | undefined);
 		if (watch) {
 			show(watch.value.docs);

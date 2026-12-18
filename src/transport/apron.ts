@@ -413,7 +413,7 @@ export class ApronTransport implements Transport {
 			drop: () => {
 				if (this.live.get(chatId) !== open) return; // settled already, or being settled
 				this.live.delete(chatId);
-				void this.abandon(chatId, open, "its turn failed");
+				void this.abandon(chatId, open, "no reply will settle it");
 			},
 		};
 		open.halt = () => {
@@ -607,9 +607,13 @@ export class ApronTransport implements Transport {
 		return { room_id: chatId, ...(reply?.replyTo && /^\d+$/.test(reply.replyTo) ? { reply_to: { message_id: reply.replyTo } } : {}) };
 	}
 
-	/** The agent has a shell and this token is a file on its disk: it must never quote the credential into a room. */
+	/**
+	 * The agent has a shell, and each credential is a file on its disk — this token, and the other
+	 * channel's in `.env`. None of them may reach a room, in a reply or in a run's thinking.
+	 */
 	private redact(text: string): string {
-		return this.token ? text.split(this.token).join("[redacted]") : text;
+		for (const secret of [this.token, process.env.DISCORD_BOT_TOKEN]) if (secret) text = text.split(secret).join("[redacted]");
+		return text;
 	}
 
 	/** The inference turn is over: typing stops before delivery work (the voice upload), as on Discord. */
