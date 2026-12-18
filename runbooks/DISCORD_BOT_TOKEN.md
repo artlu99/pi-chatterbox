@@ -17,6 +17,14 @@ Does **not** need: Presence Intent, Server Members Intent, voice-channel permiss
 *messages* are files, not the voice gateway), `applications.commands` (no slash commands),
 or OAuth2 flows. Least privilege: skip everything else.
 
+Checked live on 2026-12-18 (read-only, through the API as the bot): its role on the owner's
+server carries more than this recipe's invite — Create Invite, **Add Reactions**, Stream,
+Connect, Speak, Use Voice Activity, Change Nickname, Use External Emoji, Use External
+Stickers, Use Application Commands, Request to Speak, Create Public Threads, Create Private
+Threads, Send Messages in Threads — none of which pi-chatterbox uses today. Reading reactions
+is a matter of two standard gateway intents, not of a permission. The table above is still
+everything it *needs*.
+
 ## 1. Create the application
 
 1. Open <https://discord.com/developers/applications> → **New Application**.
