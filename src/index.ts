@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { privateMode, resolveCompactorSpec, resolveModelSpec } from "./model.js";
 import { Agent } from "./agent.js";
-import { describeVenice, veniceMode } from "./providers.js";
+import { describeImgn, describeVenice, imgnMode, veniceMode } from "./providers.js";
 import { PocketTts, describeVoice } from "./tts.js";
 import { Forwarder } from "./forward.js";
 import { ReplayCursor, planReplay } from "./replay.js";
@@ -92,10 +92,14 @@ async function main(): Promise<void> {
 	console.log(
 		`privacy: ${privateMode() ? "private pair (sentinel present, re-checked per turn; history is one shared profile)" : "standard pair (no sentinel, re-checked per turn; history is one shared profile)"}`,
 	);
-	if (model.provider === "venice_ai" || compactor.provider === "venice_ai") {
-		console.log(await describeVenice());
-		if (compactor.provider === "venice_ai" && veniceMode() === "wallet") {
-			console.warn("warning: the compactor writes every summary with a paid venice call — wallet mode spends real money per message");
+	for (const [id, describe, mode, tag] of [
+		["venice_ai", describeVenice, veniceMode, "venice"],
+		["imgn_ai", describeImgn, imgnMode, "imgn"],
+	] as const) {
+		if (model.provider !== id && compactor.provider !== id) continue;
+		console.log(await describe());
+		if (compactor.provider === id && mode() === "wallet") {
+			console.warn(`warning: the compactor writes every summary with a paid ${tag} call — wallet mode spends real money per message`);
 		}
 	}
 

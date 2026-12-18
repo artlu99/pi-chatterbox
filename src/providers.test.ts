@@ -11,11 +11,22 @@ import {
 	VENICE_BASE_URL_ENV,
 	VENICE_MODELS,
 	VENICE_TOPUP_ENV,
-	VENICE_TOPUP_MAX_PER_PROCESS,
+	WALLET_TOPUP_MAX_PER_PROCESS,
 	VENICE_X402_KEY_ENV,
+	DEFAULT_IMGN_BASE_URL,
+	IMGN_API_KEY_ENV,
+	IMGN_BASE_URL_ENV,
+	IMGN_MODELS,
+	IMGN_TOPUP_ENV,
+	IMGN_X402_KEY_ENV,
+	IMGNAI,
 	createAppModels,
+	describeImgn,
 	describeVenice,
 	handleLedger402,
+	imgnMode,
+	imgnProvider,
+	imgnTopUpUsd,
 	veniceMode,
 	veniceProvider,
 	veniceTopUpUsd,
@@ -224,7 +235,7 @@ test("handleLedger402: disabled top-up fails with the fund-it sentence and never
 test("handleLedger402: the per-process cap stops the spend loop", async () => {
 	const calls: string[] = [];
 	await assert.rejects(
-		handleLedger402(scriptedLedger({ retryStatus: 200 }, calls), 5, { count: VENICE_TOPUP_MAX_PER_PROCESS }),
+		handleLedger402(scriptedLedger({ retryStatus: 200 }, calls), 5, { count: WALLET_TOPUP_MAX_PER_PROCESS }),
 		/top-up limit for this process/,
 	);
 	assert.deepEqual(calls, []);
@@ -252,6 +263,84 @@ test("describeVenice names the mode and the armed spending", async () => {
 	assert.match(
 		await describeVenice({ [VENICE_X402_KEY_ENV]: WALLET_KEY, [VENICE_TOPUP_ENV]: "0" }),
 		/top-up disabled \(VENICE_X402_TOPUP_USD=0\)/,
+	);
+});
+
+// — imgnAI Katana —
+
+const imgnRegistry = (env: Record<string, string | undefined>) => {
+	const models = createModels();
+	models.setProvider(imgnProvider(env));
+	return models;
+};
+
+test("imgn_ai is registered beside venice_ai, with exactly its own pinned models on the OpenAI protocol", () => {
+	const imgn = createAppModels({}).getProvider("imgn_ai")!;
+	assert.ok(imgn, "imgn_ai is in the app registry");
+	assert.equal(IMGN_MODELS.length, 5);
+	assert.deepEqual(
+		imgn.getModels().map((m) => m.id).sort(),
+		[...IMGN_MODELS].sort(),
+	);
+	for (const model of imgn.getModels()) {
+		assert.equal(model.api, "openai-completions");
+		assert.equal(model.baseUrl, DEFAULT_IMGN_BASE_URL);
+		assert.equal(model.provider, "imgn_ai");
+	}
+	assert.equal(imgn.getModels().find((m) => m.id === "glm-uncensored-latest-private")?.contextWindow, 1_048_576);
+	assert.equal(createAppModels({}).getModel("imgn_ai", "openai-gpt-oss-120b"), undefined, "Venice's ids are not Katana's");
+	assert.equal(createAppModels({}).getModel("venice_ai", "glm-flash-latest-private"), undefined, "nor the other way round");
+});
+
+test("IMGN_BASE_URL overrides the endpoint, on the provider and on every model", () => {
+	const custom = "http://127.0.0.1:8443/v1";
+	const models = imgnRegistry({ [IMGN_BASE_URL_ENV]: `  ${custom}  ` });
+	assert.equal(models.getProvider("imgn_ai")!.baseUrl, custom);
+	assert.ok(models.getModels("imgn_ai").every((m) => m.baseUrl === custom));
+});
+
+test("imgn_ai auth: the combined key:secret rides the Bearer, wallet mode is venice's placeholder, unconfigured when unset", async () => {
+	assert.equal(await imgnRegistry({}).getAuth("imgn_ai"), undefined, "no credential set");
+
+	await withEnv(IMGN_API_KEY_ENV, "key:secret", async () => {
+		const auth = await imgnRegistry({}).getAuth("imgn_ai");
+		assert.ok(auth);
+		assert.equal(auth.source, IMGN_API_KEY_ENV);
+		assert.deepEqual(auth.auth.headers, { Authorization: "Bearer key:secret" }, "the documented combined token, unsplit");
+		assert.equal(auth.auth.apiKey, undefined);
+	});
+
+	const walletAuth = await imgnRegistry({ [IMGN_X402_KEY_ENV]: WALLET_KEY }).getAuth("imgn_ai");
+	assert.ok(walletAuth);
+	assert.equal(walletAuth.source, IMGN_X402_KEY_ENV);
+	assert.deepEqual(walletAuth.auth.headers, { Authorization: "unused" });
+	assert.equal(imgnMode({ [IMGN_API_KEY_ENV]: "k", [IMGN_X402_KEY_ENV]: WALLET_KEY }), "key", "the API key wins here too");
+});
+
+test("a malformed imgnAI wallet key fails provider construction, naming its own variable", () => {
+	assert.throws(() => imgnProvider({ [IMGN_X402_KEY_ENV]: "dummy" }), /IMGN_X402_PRIVATE_KEY must be a 0x-prefixed 64-hex EVM private key/);
+	assert.throws(() => imgnProvider({ [IMGN_X402_KEY_ENV]: `0x${"zz".repeat(32)}` }), /IMGN_X402_PRIVATE_KEY must be/);
+});
+
+test("imgnAI's top-up knob parses like venice's, from its own variable", () => {
+	assert.equal(imgnTopUpUsd({}), 5);
+	assert.equal(imgnTopUpUsd({ [VENICE_TOPUP_ENV]: "0" }), 5, "venice's knob does not reach imgnAI");
+	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "0" }), 0);
+	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "1" }), 1);
+	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "garbage" }), 5);
+});
+
+test("describeImgn names the mode and the armed spending", async () => {
+	assert.match(await describeImgn({}), /no credential set — set IMGN_API_KEY or IMGN_X402_PRIVATE_KEY/);
+	assert.equal(await describeImgn({ [IMGN_API_KEY_ENV]: "k" }), "imgn: API key mode");
+	assert.match(await describeImgn({ [IMGN_X402_KEY_ENV]: WALLET_KEY }), /^imgn: wallet 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A on Base; top-up \$5\.00 up to 3× per process$/);
+	assert.match(await describeImgn({ [IMGN_X402_KEY_ENV]: WALLET_KEY, [IMGN_TOPUP_ENV]: "0" }), /top-up disabled \(IMGN_X402_TOPUP_USD=0\)/);
+});
+
+test("handleLedger402 names the provider it ran for", async () => {
+	await assert.rejects(
+		handleLedger402(scriptedLedger({ retryStatus: 200 }, []), 0, { count: 0 }, IMGNAI),
+		/the imgnAI ledger for 0xabc is empty — fund it with USDC on Base, or set IMGN_X402_TOPUP_USD/,
 	);
 });
 
