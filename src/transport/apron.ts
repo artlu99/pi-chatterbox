@@ -198,7 +198,6 @@ export class ApronTransport implements Transport {
 	/** Told to the model each turn, since it shapes how answers should be written. */
 	readonly context =
 		"Channel: Apron (a self-hosted chat app). Replies render Markdown, and a single line break renders as one. No length limit, so a reply stays one message; keep it as short as the task allows.";
-	readonly mirrorChatId: string | undefined;
 
 	private readonly url: string;
 	private token: string | undefined;
@@ -265,7 +264,6 @@ export class ApronTransport implements Transport {
 			"Yours is your account's user_id on the server (on an aprond-tokens server: its entry in [tokens] id).",
 		);
 		this.roomIds = idList(options.roomIds.join(" "));
-		this.mirrorChatId = this.roomIds[0];
 		if (this.roomIds.length === 0) {
 			throw new Error(
 				"ApronTransport: APRON_ROOM_IDS is empty. Name the rooms the agent lives in: it answers every message in each, and the first is where replies to messages from another channel are posted.",

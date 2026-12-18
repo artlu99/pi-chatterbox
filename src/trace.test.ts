@@ -42,34 +42,27 @@ test("tail: keeps the end of a text, whole characters, cut at a line where the c
 	assert.equal(tail(emoji.repeat(1600), 1501), emoji.repeat(750), "whole characters only");
 });
 
-test("liveReplies: opens a live message where the reply will land — the chat asked in, quoting the message, and each other channel's mirror, without one", async () => {
+test("liveReplies: opens one live message where the reply will land — the chat asked in, quoting the message — and nowhere else", async () => {
 	const asked: Array<[string, string, string | undefined]> = []; // channel, chat, the message it quotes
 	const live = (): LiveReply => ({ show() {}, settled() {}, drop() {} });
 	const apron = {
 		name: "apron",
-		mirrorChatId: "general",
 		liveReply: async (chatId: string, replyTo?: string) => (asked.push(["apron", chatId, replyTo]), live()),
 	} as unknown as Transport;
-	const discord = { name: "discord", mirrorChatId: "chan-1" } as unknown as Transport; // nothing in it can hold a live message
-	const cli = { name: "cli" } as unknown as Transport;
 	const broken = {
 		name: "broken",
-		mirrorChatId: "nowhere",
 		liveReply: async () => {
 			throw new Error("no live text today");
 		},
 	} as unknown as Transport;
 	const message = (chatId: string, messageId: string) => ({ chatId, messageId, text: "hello" });
 
-	// Asked on Discord: Apron mirrors the reply, so Apron shows the run — in its mirror room, quoting nothing.
-	assert.equal((await liveReplies([discord, apron, broken], discord, message("chan-1", "m1"))).length, 1, "one live message; a channel that cannot open one is left out, and never fatal");
-	assert.deepEqual(asked, [["apron", "general", undefined]]);
-	// Asked on Apron: its own room, quoting the message. Discord is not asked, having nothing to hold one.
-	asked.length = 0;
-	await liveReplies([discord, apron], apron, message("general", "m2"));
-	assert.deepEqual(asked, [["apron", "general", "m2"]]);
-	// A channel that mirrors nothing gets no live message for another channel's message.
-	asked.length = 0;
-	await liveReplies([cli, apron], cli, message("dm", "m3"));
-	assert.deepEqual(asked, [["apron", "general", undefined]]);
+	// Asked on Apron: its own room, quoting the message.
+	const [one] = await liveReplies(apron, message("general", "m1"));
+	assert.ok(one, "the channel that can hold one holds it");
+	assert.deepEqual(asked, [["apron", "general", "m1"]]);
+	// A channel that cannot open one is left out, and it is never fatal.
+	assert.deepEqual(await liveReplies(broken, message("dm", "m2")), []);
+	// Origin-only: no other channel is asked, there being no other place the reply will land.
+	assert.equal(asked.length, 1);
 });

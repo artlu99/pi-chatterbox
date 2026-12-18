@@ -202,9 +202,9 @@ async function main(): Promise<void> {
 			// turn is about to be journaled, so a turn that never starts loses no note.
 			const text = notes.into(transport, msg);
 			console.log(`[${transport.name}/${msg.chatId}] ${who}${text}`);
-			// Where the reply will land, a channel that can hold a live message shows the run while it is made (src/trace.ts) —
-			// but the turn waits no longer than LIVE_OPEN_MS for them to open, and one that opens after that is dropped.
-			const opening = liveReplies(transports, transport, msg);
+			// Where the reply will land — the origin chat only (src/trace.ts) — a channel that can hold a live message
+			// shows the run while it is made; the turn waits no longer than LIVE_OPEN_MS for it to open.
+			const opening = liveReplies(transport, msg);
 			const opened = await Promise.race([opening, sleep(LIVE_OPEN_MS).then(() => null)]);
 			if (opened) lives.push(...opened);
 			else void opening.then((late) => void late.forEach((live) => live.drop()), () => {});
@@ -240,8 +240,7 @@ async function main(): Promise<void> {
 			// the log line above.
 			const message = redact(err instanceof Error ? err.message : String(err));
 			const short = message.length > 300 ? `${message.slice(0, 300).trimEnd()} …` : message;
-			// No reply will settle the run's live messages now: this channel's takes the error, a mirror's is dropped —
-			// dropped even when the error itself cannot be sent.
+			// No reply will settle the run's live message now: it takes the error, even when the error itself cannot be sent.
 			try {
 				await transport.send(msg.chatId, `error: ${short}`);
 			} finally {

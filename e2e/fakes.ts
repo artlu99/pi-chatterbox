@@ -510,10 +510,10 @@ export class FakeApron {
 export const TELEGRAM_BOT_ID = 700000001; // Telegram ids are small integers: ones past 2^53 could not be sent as numbers
 export const TELEGRAM_OWNER_ID = "700000002";
 export const TELEGRAM_STRANGER_ID = "700000003";
-/** A group the bot is listed in: every message there is answered, and it is where other channels' replies are mirrored. */
+/** A group the bot is listed in: every message there is answered. */
 export const TELEGRAM_CHAT = "-1009000000001";
 export const SLACK_BOT_ID = "U900000000000000001";
-/** A channel the bot is listed in: every message there is answered, and it is where other channels' replies are mirrored. */
+/** A channel the bot is listed in: every message there is answered. */
 export const SLACK_CHANNEL = "C9000000000000001";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1002,12 +1002,12 @@ export function spawnBot(options: BotOptions): Bot {
 		TELEGRAM_API_BASE: options.telegramPort ? `http://127.0.0.1:${options.telegramPort}` : "",
 		TELEGRAM_BOT_TOKEN: options.telegramPort ? "e2e-telegram-token" : "",
 		TELEGRAM_ALLOWED_USER_IDS: options.telegramPort ? TELEGRAM_OWNER_ID : "",
-		TELEGRAM_CHAT_IDS: options.telegramPort ? TELEGRAM_CHAT : "", // listed-chat mode, so there is somewhere to mirror to
+		TELEGRAM_CHAT_IDS: options.telegramPort ? TELEGRAM_CHAT : "", // listed-chat mode
 		SLACK_API_BASE: options.slackPort ? `http://127.0.0.1:${options.slackPort}/api` : "",
 		SLACK_BOT_TOKEN: options.slackPort ? "xoxb-e2e" : "",
 		SLACK_APP_TOKEN: options.slackPort ? "xapp-e2e" : "",
 		SLACK_ALLOWED_USER_IDS: options.slackPort ? OWNER_ID : "",
-		SLACK_CHANNEL_IDS: options.slackPort ? SLACK_CHANNEL : "", // listed-channel mode, so there is somewhere to mirror to
+		SLACK_CHANNEL_IDS: options.slackPort ? SLACK_CHANNEL : "", // listed-channel mode
 		POCKET_TTS_URL: options.ttsUrl ?? "",
 		TTS_VOICE: "",
 		TTS_VOICE_DIR: "",

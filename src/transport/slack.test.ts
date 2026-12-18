@@ -291,9 +291,8 @@ test("transport: an allowed DM reaches the handler, the reply posts to the same 
 	assert.equal(post.contentType, "application/json; charset=utf-8");
 });
 
-test("transport: a reply lands where the question was asked — in its thread, or in the channel — and the first listed channel mirrors other channels' replies", async () => {
+test("transport: a reply lands where the question was asked — in its thread, or in the channel", async () => {
 	const h = harness({ channelIds: [CHANNEL, "C000000021"] });
-	assert.equal(h.transport.mirrorChatId, CHANNEL);
 	await running(h, async () => {
 		h.server.event(channelMessage("in a thread", { thread_ts: "1700000000.000001" }));
 		h.server.event(channelMessage("top-level", { ts: "1700000000.000201" }));
@@ -546,9 +545,7 @@ test("transport: refuses to exist without its tokens, with ones that look swappe
 		const fromEnv = SlackTransport.fromEnv();
 		assert.equal(fromEnv.name, "slack");
 		assert.equal(fromEnv.voice, true);
-		assert.equal(fromEnv.mirrorChatId, CHANNEL, "the first listed channel is where other channels' replies are posted");
 		delete process.env.SLACK_CHANNEL_IDS;
-		assert.equal(SlackTransport.fromEnv().mirrorChatId, undefined, "nothing to mirror to without a channel list");
 	} finally {
 		process.env = saved;
 	}

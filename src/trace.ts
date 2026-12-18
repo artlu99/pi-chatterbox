@@ -1,7 +1,7 @@
 /**
  * What a run shows while it is made: its thinking. Pi Durable commits the response being generated
  * to `pi.live` as it streams (throttled to every 100 ms), and a conversation watch hands each commit
- * to the handler, which puts the text on every channel that can hold a live message (`LiveReply`).
+ * to the handler, which puts the text on the live message of the chat the message came from (`LiveReply`).
  * The model is not told any of this.
  */
 import type { InboundMessage, LiveReply, Transport } from "./transport/types.js";
@@ -13,25 +13,19 @@ export interface RunLive {
 }
 
 /**
- * A live message on every channel that can hold one, where this message's reply will land: the chat
- * it was asked in, quoting the message, and each other channel's mirror, without a quote.
- * Best-effort — a channel that cannot show a run answers null, and a failure to open one is logged
- * and left out.
+ * A live message opens where the reply will land — the chat the message was asked in, quoting it.
+ * Origin-only since 2026-12-18: a live message is a promise that the reply will settle it, and with
+ * replies going to their origin alone, no other channel will. Best-effort — a failure to open one is
+ * logged and never costs the turn.
  */
-export async function liveReplies(transports: readonly Transport[], origin: Transport, msg: InboundMessage): Promise<LiveReply[]> {
-	const targets: Array<[Transport, string, string | undefined]> = [[origin, msg.chatId, msg.messageId]];
-	for (const transport of transports) if (transport !== origin && transport.mirrorChatId) targets.push([transport, transport.mirrorChatId, undefined]);
-	const lives = await Promise.all(
-		targets.map(async ([transport, chatId, replyTo]) => {
-			try {
-				return (await transport.liveReply?.(chatId, replyTo)) ?? null;
-			} catch (error) {
-				console.error(`[trace] ${transport.name}: the run will not be shown live here: ${error instanceof Error ? error.message : error}`);
-				return null;
-			}
-		}),
-	);
-	return lives.filter((live): live is LiveReply => live !== null);
+export async function liveReplies(origin: Transport, msg: InboundMessage): Promise<LiveReply[]> {
+	try {
+		const live = await origin.liveReply?.(msg.chatId, msg.messageId);
+		return live ? [live] : [];
+	} catch (error) {
+		console.error(`[trace] ${origin.name}: the run will not be shown live here: ${error instanceof Error ? error.message : error}`);
+		return [];
+	}
 }
 
 /** What a caller wants to know of a run while it is on, and when it settles (`Agent.ask`). */

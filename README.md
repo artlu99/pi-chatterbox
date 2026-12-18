@@ -151,9 +151,10 @@ processes outright.
   [Apron](https://apron.chat) room: `CHANNEL=apron`, or `CHANNEL=discord,apron`
   for both at once. Set `APRON_URL`, the bot's `APRON_TOKEN` (or
   `APRON_TOKEN_FILE`), your `APRON_ALLOWED_USER_IDS` and the `APRON_ROOM_IDS` it
-  lives in. With both channels **every reply goes to both** — back to the
-  channel it was asked on, and to the other one's first room or channel. A
-  voice reply is a voice bubble on Discord and an MP3 the Apron client plays.
+  lives in. A reply goes **only where it was asked** — ask on Discord,
+  answered on Discord; ask in Apron, answered in Apron (2026-12-18; it used
+  to go to both). A voice reply is a voice bubble on Discord and an MP3 the
+  Apron client plays.
   On Apron a reply quotes the message it answers, and one redelivered after
   a crash never appears twice. A reaction you put on **its** message — a
   thumbs-up, say — is noticed without being answered: the agent is told at
@@ -228,9 +229,10 @@ processes outright.
   remain the least-exercised paths. Telegram and Slack are both live since
   2026-12-18 — Telegram with voice notes, Slack answering @mentions as text
   while its voice shape is re-tested after a real-API refusal.
-- **A channel that is down misses a reply.** With several channels, only the
-  channel a reply was asked on gets it retried; the other channel gets one
-  attempt, and a failure there is logged and let go.
+- **A reply waits for its own channel.** With several channels, a reply
+  belongs to the channel it was asked on; if that channel is down, the reply
+  stays in the journal and ships when it returns (given up after five failed
+  sweeps, so a dead chat cannot block the others).
 - **Voice that fails is text.** If the TTS service is down, erroring or
   hanging, or the reply is not speakable, you get the text on every channel.
   With `POCKET_TTS_URL` set and the service down, the bot still says at boot

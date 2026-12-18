@@ -175,8 +175,6 @@ export class TelegramTransport implements Transport {
 		"Channel: Telegram (a chat app). Replies show as plain text — Markdown shows literally, so write none — and a reply longer than 4096 characters is split into several messages, so keep each reply as short as the task allows.";
 	/** Telegram carries voice notes. */
 	readonly voice = true;
-	/** With chats configured, a reply to a message from another channel is posted in the first of them. */
-	readonly mirrorChatId: string | undefined;
 
 	private readonly token: string;
 	private readonly base: string;
@@ -208,7 +206,6 @@ export class TelegramTransport implements Transport {
 		);
 		const chatIds = idList((options.chatIds ?? []).join(" "));
 		this.chatIds = new Set(chatIds);
-		this.mirrorChatId = chatIds[0];
 		this.base = (options.apiBase?.trim() || "https://api.telegram.org").replace(/\/+$/, "");
 		this.fetcher = options.fetch ?? fetch;
 		this.pollSeconds = options.pollSeconds ?? POLL_SECONDS;

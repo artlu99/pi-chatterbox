@@ -40,7 +40,7 @@ async function exitCode(bot: ReturnType<typeof spawnBot>, ms: number): Promise<n
 
 const link = "See https://example.com/one for the details."; // a link keeps a reply text: the voice gate sends links only as text
 
-test("e2e: Telegram and Slack at once — a stranger is refused; a message on either is answered there and mirrored to the other; one synthesis is Telegram's voice note and Slack's MP3 file", { timeout: 150_000 }, async () => {
+test("e2e: Telegram and Slack at once — a stranger is refused; a message is answered only on its own channel; one synthesis is Telegram's voice note and Slack's MP3 file", { timeout: 150_000 }, async () => {
 	const profile = "e2e-telegram-slack";
 	rmProfile(profile);
 	const model = new FakeModelServer();
@@ -66,10 +66,11 @@ test("e2e: Telegram and Slack at once — a stranger is refused; a message on ei
 		assert.match(bot.output, /on channels "telegram, slack"/);
 		await until(() => telegram.signIns >= 1 && slack.opens >= 1, "both sign-ins");
 
-		// The held message is answered once, on Telegram and mirrored to Slack (a link keeps it text).
-		await until(() => telegram.sent.length === 1 && slack.posted.length === 1, "the held message answered", 30_000, () => bot.output);
+		// The held message is answered once, on Telegram alone (a link keeps it text).
+		await until(() => telegram.sent.length === 1, "the held message answered", 30_000, () => bot.output);
 		assert.deepEqual(telegram.sent[0], { chat_id: TELEGRAM_OWNER_ID, text: held, reply_to: 101 });
-		assert.deepEqual(slack.posted[0], { channel: SLACK_CHANNEL, text: held, unfurl_links: false, blocks: [{ type: "markdown", text: held }] });
+		assert.equal(slack.posted.length, 0, "origin-only: Slack sees nothing of a Telegram reply");
+		assert.deepEqual(slack.completions, [], "and no voice of it either");
 		assert.equal(model.chatRequests.length, 1);
 
 		// A stranger's DM on Telegram is refused by the allowlist — no turn.
@@ -83,7 +84,7 @@ test("e2e: Telegram and Slack at once — a stranger is refused; a message on ei
 		const spoken = "This reply is plain spoken prose, short and clean.";
 		model.chatReply = () => spoken;
 		telegram.sendUpdate(TELEGRAM_OWNER_ID, longMessage("Say something for the record"), { id: TELEGRAM_CHAT, type: "supergroup" });
-		await until(() => telegram.voices.length === 1 && slack.uploads.length === 1, "the voice reply on both channels", 30_000, () => bot.output);
+		await until(() => telegram.voices.length === 1, "the voice reply on Telegram", 30_000, () => bot.output);
 		const note = telegram.voices[0]!;
 		assert.equal(note.bytes.subarray(0, 4).toString(), "OggS", "real ffmpeg output");
 		assert.deepEqual(
@@ -91,31 +92,30 @@ test("e2e: Telegram and Slack at once — a stranger is refused; a message on ei
 			["voice-message.ogg", "audio/ogg", TELEGRAM_CHAT, 103, "0"],
 			"the note quotes the message it answers (the third update), with its duration in whole seconds",
 		);
-		// On Slack the file is shared at completion to the listed channel, with nothing beside it — no post at all.
-		assert.deepEqual(slack.completions, [{ channel_id: SLACK_CHANNEL, files: ["F000001"] }]);
-		assert.equal(slack.posted.length, 1, "the held message's mirror is the only post: the voice reply is the file alone");
-		assert.equal(slack.uploads[0]!.contentType, "audio/mpeg");
-		assert.ok(slack.uploads[0]!.bytes.length > 100, "the MP3 went to the file host");
-		assert.deepEqual(tts.spoken, [spoken], "exactly one synthesis for both channels");
+		// Origin-only: Slack sees nothing of a Telegram reply — no post, no upload, no completion.
+		assert.equal(slack.posted.length, 0);
+		assert.equal(slack.uploads.length, 0);
+		assert.deepEqual(slack.completions, []);
+		assert.deepEqual(tts.spoken, [spoken], "one synthesis, for its origin alone");
 		assert.match(JSON.stringify(model.chatRequests[0]), /plain text — Markdown shows literally/, "Telegram's rendering note reached the prompt");
 		assert.match(JSON.stringify(model.chatRequests[0]), /stay one message of up to 12000 characters/, "and Slack's");
 
-		// Asked in a Slack DM: answered there as a markdown block with the text beside it, and mirrored to the Telegram group as plain text.
+		// Asked in a Slack DM: answered there as a markdown block with the text beside it — and Telegram sees nothing of it.
 		model.chatReply = () => link;
 		const dm = slack.sendEvent({ type: "message", channel_type: "im", user: OWNER_ID, channel: "D-e2e-dm", text: longMessage("Now give me a link"), ts: "1700000000.000001" });
-		await until(() => slack.posted.length === 2 && telegram.sent.length === 2, "the text reply on both channels", 30_000, () => bot.output);
-		assert.deepEqual(slack.posted[1], { channel: "D-e2e-dm", text: link, unfurl_links: false, blocks: [{ type: "markdown", text: link }] });
-		assert.deepEqual(telegram.sent.slice(1), [{ chat_id: TELEGRAM_CHAT, text: link }], "the mirror carries the reply alone, with no quote");
+		await until(() => slack.posted.length === 1, "the text reply on Slack", 30_000, () => bot.output);
+		assert.deepEqual(slack.posted[0], { channel: "D-e2e-dm", text: link, unfurl_links: false, blocks: [{ type: "markdown", text: link }] });
 		assert.ok(slack.acked.includes(dm), "the event was acknowledged");
+		assert.equal(telegram.sent.length, 1, "origin-only: Telegram sees nothing of a Slack reply");
 		assert.equal(telegram.voices.length, 1, "a link is text: still one voice note");
 
 		// A stranger on Slack is refused too — and still acknowledged, so Slack stops asking.
 		slack.sendEvent({ type: "message", channel_type: "im", user: "900000000000000003", channel: "D-e2e-stranger", text: longMessage("Let me in too"), ts: "1700000000.000002" });
 		await until(() => /not in SLACK_ALLOWED_USER_IDS/.test(bot.output), "Slack's refusal in the log");
-		assert.equal(slack.posted.length, 2);
+		assert.equal(slack.posted.length, 1);
 
-		// A Slack thread is answered in its thread.
-		const inThread = "In the thread — https://example.com/in-the-thread";
+		// A Slack thread is answered in its thread — spoken prose, so the reply is the MP3 shared there.
+		const inThread = "In the thread, spoken plainly.";
 		model.chatReply = () => inThread;
 		slack.sendEvent({
 			type: "message",
@@ -126,8 +126,9 @@ test("e2e: Telegram and Slack at once — a stranger is refused; a message on ei
 			ts: "1700000000.000006",
 			text: longMessage("And in the thread"),
 		});
-		await until(() => slack.posted.length === 3, "the threaded reply", 30_000, () => bot.output);
-		assert.deepEqual(slack.posted[2], { channel: SLACK_CHANNEL, thread_ts: "1700000000.000005", text: inThread, unfurl_links: false, blocks: [{ type: "markdown", text: inThread }] });
+		await until(() => slack.completions.length === 1, "the threaded voice reply", 30_000, () => bot.output);
+		assert.deepEqual(slack.completions[0], { channel_id: SLACK_CHANNEL, thread_ts: "1700000000.000005", files: ["F000001"] }, "the file is shared into its thread");
+		assert.equal(slack.posted.length, 1, "the DM reply is still the only text post: the file alone carries no transcript");
 
 		// Two Telegram DMs that arrive together are answered in order, each quoting its message (a link keeps them text).
 		const first = "First — https://example.com/first";
@@ -136,10 +137,10 @@ test("e2e: Telegram and Slack at once — a stranger is refused; a message on ei
 		model.chatReply = () => ((model.chatRequests.length - before) % 2 ? first : second);
 		telegram.sendUpdate(TELEGRAM_OWNER_ID, longMessage("First of two"));
 		telegram.sendUpdate(TELEGRAM_OWNER_ID, longMessage("Second of two"));
-		// The two mirrored Slack replies are behind the held one and the link mirror.
-		await until(() => telegram.sent.length === 5, "both answers", 30_000, () => bot.output);
+		// Behind the held reply.
+		await until(() => telegram.sent.length === 3, "both answers", 30_000, () => bot.output);
 		assert.deepEqual(
-			telegram.sent.slice(3).map((m) => [m.chat_id, m.text, m.reply_to]),
+			telegram.sent.slice(1).map((m) => [m.chat_id, m.text, m.reply_to]),
 			[
 				[TELEGRAM_OWNER_ID, first, 104],
 				[TELEGRAM_OWNER_ID, second, 105],

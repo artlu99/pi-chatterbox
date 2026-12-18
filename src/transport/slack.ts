@@ -177,8 +177,6 @@ export class SlackTransport implements Transport {
 		"Channel: Slack (a team chat app). Replies render Markdown and stay one message of up to 12000 characters, so keep each reply as short as the task allows.";
 	/** Slack carries a voice reply as a playable file (it has no voice bubble). */
 	readonly voice = true;
-	/** With channels configured, a reply to a message from another channel is posted in the first of them. */
-	readonly mirrorChatId: string | undefined;
 
 	private readonly botToken: string;
 	private readonly appToken: string;
@@ -225,7 +223,6 @@ export class SlackTransport implements Transport {
 		);
 		const channelIds = idList((options.channelIds ?? []).join(" "));
 		this.channelIds = new Set(channelIds);
-		this.mirrorChatId = channelIds[0];
 		this.base = (options.apiBase?.trim() || "https://slack.com/api").replace(/\/+$/, "");
 		this.connectSocket = options.socket ?? openSocket;
 		this.fetcher = options.fetch ?? fetch;

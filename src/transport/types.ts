@@ -14,8 +14,6 @@
  *                        Discord        Apron            Telegram        Slack           CLI
  * carries text           send()         send()           send()          send()          send()
  * carries a voice reply  voice → true   voice → true     voice → true    voice → true    voice → false
- * where other channels'  mirrorChatId   mirrorChatId     mirrorChatId    mirrorChatId    —
- *   replies are posted
  * shows a working        endTyping()    endTyping()      endTyping()     — (none for      —
  *   indicator                                                               an app)
  * replays what arrived   —              missed(),        —               —               —
@@ -30,6 +28,9 @@
  *   message              next turn       next turn
  * holds a live,          —              liveReply(),      —               —               —
  *   replaceable message
+ *
+ * Replies go only to the channel a message came from — origin-only, the owner's
+ * decision of 2026-12-18; the mirror row above was removed with it.
  *
  * What the core owes a channel: every reply carries a `key` that stays the same
  * across redeliveries and a `replyTo` when it answers one message of that
@@ -95,8 +96,8 @@ export interface OutboundReply {
 	key?: string;
 	/**
 	 * This channel's id of the message being answered, when the reply answers exactly one. A channel
-	 * that can quote does (Apron); a reply to several messages at once, or one mirrored from another
-	 * channel, carries none. A quote that the channel cannot place must never cost the reply.
+	 * that can quote does (Apron). A reply to several messages at once carries none. A quote that the
+	 * channel cannot place must never cost the reply.
 	 */
 	replyTo?: string;
 }
@@ -125,11 +126,6 @@ export interface Transport {
 	 * how long they may be. Optional; omitted, the model is told nothing about the channel.
 	 */
 	readonly context?: string;
-	/**
-	 * Where a reply goes when its message came from another transport: several channels can share one
-	 * agent, and every reply goes to each of them. Unset: only this transport's own messages are answered here.
-	 */
-	readonly mirrorChatId?: string;
 	/** Whether the channel can carry a voice reply at all. False: every reply goes out as text, whatever audio it has. */
 	readonly voice: boolean;
 	/** Connect and start delivering inbound messages to the handler. `onEnd` fires when the transport's input ends for good. */

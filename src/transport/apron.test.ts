@@ -718,7 +718,6 @@ test("fromEnv: the token is APRON_TOKEN, or the one line of the file APRON_TOKEN
 		writeFileSync(process.env.APRON_TOKEN_FILE, "file-token\n");
 		const fromFile = ApronTransport.fromEnv();
 		assert.equal(fromFile.name, "apron");
-		assert.equal(fromFile.mirrorChatId, "general", "the first room is where other channels' replies are posted");
 		process.env.APRON_TOKEN_FILE = join(dir, "nowhere");
 		assert.throws(() => ApronTransport.fromEnv(), /cannot read APRON_TOKEN_FILE/);
 		delete process.env.APRON_TOKEN_FILE;
@@ -885,18 +884,18 @@ test("liveReply: a server without `embed:append` and `edit` is offered none, and
 	await h.transport.stop();
 });
 
-test("liveReply: a failed turn leaves nothing behind — its channel's live message takes the error, a mirror's is dropped", async () => {
+test("liveReply: a failed turn leaves nothing behind — its chat's live message takes the error, one that no reply will ever settle is dropped", async () => {
 	const h = harness();
 	await h.start();
 	const own = await liveIn(h);
-	const mirror = (await h.transport.liveReply("mirror"))!; // where another channel's reply is mirrored
+	const other = (await h.transport.liveReply("other"))!; // a live message no reply will ever settle
 	await sleep(20);
 	await h.transport.send("general", "error: no model"); // as the handler does for a turn that failed
 	own.drop();
-	mirror.drop();
+	other.drop();
 	assert.equal(h.server.made.get("501")!.text, "error: no model", "the origin's live message was settled by the error text");
 	assert.equal(h.server.made.get("501")!.deleted, undefined, "so dropping it afterwards changes nothing");
-	assert.equal(h.server.made.get("502")!.deleted, true, "the mirror's is removed: no reply was ever going to settle it");
+	assert.equal(h.server.made.get("502")!.deleted, true, "it is removed: no reply was ever going to settle it");
 	assert.equal(h.server.made.get("502")!.live, undefined, "and its writer was answered");
 	await h.transport.stop();
 });

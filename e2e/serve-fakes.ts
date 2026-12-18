@@ -38,7 +38,7 @@ const env: Record<string, string> = {
 	DISCORD_API_BASE: `http://127.0.0.1:${discord.port}`,
 	DISCORD_BOT_TOKEN: "offline",
 	DISCORD_ALLOWED_USER_IDS: OWNER_ID,
-	DISCORD_ALLOWED_CHANNEL_IDS: "", // DM mode: no privileged intent, and nothing of a real server to mirror to
+	DISCORD_ALLOWED_CHANNEL_IDS: "", // DM mode: no privileged intent
 	APRON_URL: `ws://127.0.0.1:${apron.port}/ws`,
 	APRON_TOKEN: "offline",
 	APRON_ALLOWED_USER_IDS: OWNER_ID,
@@ -46,12 +46,12 @@ const env: Record<string, string> = {
 	TELEGRAM_API_BASE: `http://127.0.0.1:${telegram.port}`,
 	TELEGRAM_BOT_TOKEN: "offline",
 	TELEGRAM_ALLOWED_USER_IDS: TELEGRAM_OWNER_ID,
-	TELEGRAM_CHAT_IDS: "", // DM mode, and nothing of a real server to mirror to
+	TELEGRAM_CHAT_IDS: "", // DM mode
 	SLACK_API_BASE: `http://127.0.0.1:${slack.port}/api`,
 	SLACK_BOT_TOKEN: "xoxb-offline",
 	SLACK_APP_TOKEN: "xapp-offline",
 	SLACK_ALLOWED_USER_IDS: OWNER_ID,
-	SLACK_CHANNEL_IDS: "", // DM mode, and nothing of a real server to mirror to
+	SLACK_CHANNEL_IDS: "", // DM mode
 	POCKET_TTS_URL: `http://127.0.0.1:${tts.port}`,
 	TTS_VOICE: "",
 	TTS_VOICE_DIR: "",

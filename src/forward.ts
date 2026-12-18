@@ -45,8 +45,9 @@ export interface ForwarderOptions {
 	/** Journal text of one answer entry, rendered fresh per delivery attempt. */
 	entryText: (entryId: number) => Promise<string>;
 	/**
-	 * Every channel the agent answers on. Each delivers every reply: to its own chat when the message
-	 * came from there, else to the chat it mirrors to (`Transport.mirrorChatId`).
+	 * Every channel the agent answers on. A reply is owed to the one its message came from, and to no
+	 * other — origin-only, the owner's decision of 2026-12-18 (before that, every reply went to every
+	 * channel at once, each channel mirroring to its first configured chat).
 	 */
 	transports: readonly Transport[];
 	tts?: PocketTts;
@@ -143,18 +144,14 @@ export class Forwarder {
 							);
 						} else if (input.status === "done") {
 							// Redacted before anything is made of it: the voice would otherwise speak what the text cannot say.
-						const text = input.answerId === undefined ? "(empty answer)" : redact(await this.opts.entryText(input.answerId));
-							// One reply for every channel: synthesized once, then each channel settles it in parallel (src/deliver.ts).
-							const reply: OutboundReply = {
+							// Origin-only: the reply belongs to the channel its message came from, and to no other.
+							const text = input.answerId === undefined ? "(empty answer)" : redact(await this.opts.entryText(input.answerId));
+							await deliverReply(origin, chatId, {
 								text,
-								audio: this.opts.tts && this.opts.transports.some((t) => t.voice) ? await voiceFor(this.opts.tts, text) : null,
+								audio: this.opts.tts && origin.voice ? await voiceFor(this.opts.tts, text) : null,
 								key: `a${input.answerId ?? input.id}`, // names the reply across redeliveries: a channel that dedupes posts it once
 								replyTo: messageIdOf(input.requestId),
-							};
-							// Only the channel the message came from can quote it; a mirror carries the reply alone.
-							await this.everywhere(origin, chatId, (transport, chat) =>
-								deliverReply(transport, chat, transport === origin ? reply : { ...reply, replyTo: undefined }),
-							);
+							});
 						} else {
 							// The chat gets plain words: a string detail is the provider's own message and
 							// rides along; an object detail is raw provider JSON — logged, not bubbled.
@@ -162,9 +159,7 @@ export class Forwarder {
 							if (!plain && input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
 							const notice = redact(`run ended without an answer: ${input.reason}${plain ? ` (${input.detail})` : ""}`);
 							const quoted = messageIdOf(input.requestId);
-							await this.everywhere(origin, chatId, (transport, chat) =>
-								transport.send(chat, notice, { key: `u${input.id}`, replyTo: transport === origin ? quoted : undefined }),
-							);
+							await origin.send(chatId, notice, { key: `u${input.id}`, replyTo: quoted });
 						}
 					} catch (error) {
 						const why = error instanceof Error ? error.message : String(error);
@@ -191,23 +186,6 @@ export class Forwarder {
 			// The scan itself failed (database, disk): nothing was delivered; retry whole next sweep.
 			console.error("[delivery] sweep stopped early, retrying on the next sweep:", error instanceof Error ? error.message : error);
 		}
-	}
-
-	/**
-	 * Send one reply on every transport at once. The origin's outcome is the reply's — a failed send
-	 * there stops the sweep, which retries it — while a mirror's failure is logged and let go: the
-	 * cursor moves on with the origin, so a channel that is down misses that reply.
-	 */
-	private async everywhere(origin: Transport, chatId: string, send: (transport: Transport, chatId: string) => Promise<void>): Promise<void> {
-		const targets = this.opts.transports.map((transport) => ({ transport, chatId: transport === origin ? chatId : transport.mirrorChatId }));
-		const results = await Promise.allSettled(targets.map((t) => (t.chatId ? send(t.transport, t.chatId) : Promise.resolve())));
-		results.forEach((result, i) => {
-			if (result.status === "rejected" && targets[i]!.transport !== origin) {
-				console.error(`[delivery] not mirrored to "${targets[i]!.transport.name}": ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
-			}
-		});
-		const own = results[targets.findIndex((t) => t.transport === origin)];
-		if (own?.status === "rejected") throw own.reason;
 	}
 
 	/** One immediate catch-up sweep, then one every SWEEP_MS. */

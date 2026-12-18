@@ -429,9 +429,6 @@ test("transport: refuses to exist without a token or without an allowlist; fromE
 		const fromEnv = TelegramTransport.fromEnv();
 		assert.equal(fromEnv.name, "telegram");
 		assert.equal(fromEnv.voice, true);
-		assert.equal(fromEnv.mirrorChatId, GROUP, "the first listed chat is where other channels' replies are posted");
-		delete process.env.TELEGRAM_CHAT_IDS;
-		assert.equal(TelegramTransport.fromEnv().mirrorChatId, undefined, "nothing to mirror to in DM mode");
 	} finally {
 		process.env = saved;
 	}
