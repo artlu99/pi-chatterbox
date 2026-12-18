@@ -55,8 +55,12 @@ async function createTransports(): Promise<Transport[]> {
 					return (await import("./transport/discord.js")).DiscordTransport.fromEnv();
 				case "apron":
 					return (await import("./transport/apron.js")).ApronTransport.fromEnv();
+				case "telegram":
+					return (await import("./transport/telegram.js")).TelegramTransport.fromEnv();
+				case "slack":
+					return (await import("./transport/slack.js")).SlackTransport.fromEnv();
 				default:
-					console.error(`Unknown CHANNEL "${channel}" (cli | discord | apron; several at once: "discord,apron")`);
+					console.error(`Unknown CHANNEL "${channel}" (cli | discord | apron | telegram | slack; several at once: "discord,apron")`);
 					process.exit(1);
 			}
 		}),
@@ -286,6 +290,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-	console.error(err);
-	process.exit(1);
+	// The exit waits for the write: left to process.exit, a boot error can still be buffered in the
+	// stderr pipe and never reach the log — seen as an e2e that missed the plain-words refusal.
+	process.stderr.write(`${err instanceof Error ? err.stack ?? err.message : err}\n`, () => process.exit(1));
 });

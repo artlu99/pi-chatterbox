@@ -11,24 +11,24 @@
  * alike and never asks for a channel by name; whatever is channel-specific is
  * expressed here, as an optional member. A member that is present is a capability.
  *
- *                        Discord        Apron            CLI
- * carries text           send()         send()           send()
- * carries a voice reply  voice → true   voice → true     voice → false
- * where other channels'  mirrorChatId   mirrorChatId     —
+ *                        Discord        Apron            Telegram        Slack           CLI
+ * carries text           send()         send()           send()          send()          send()
+ * carries a voice reply  voice → true   voice → true     voice → true    voice → true    voice → false
+ * where other channels'  mirrorChatId   mirrorChatId     mirrorChatId    mirrorChatId    —
  *   replies are posted
- * shows a working        endTyping()    endTyping()      —
- *   indicator
- * replays what arrived   —              missed(),       —
+ * shows a working        endTyping()    endTyping()      endTyping()     — (none for      —
+ *   indicator                                                               an app)
+ * replays what arrived   —              missed(),        —               —               —
  *   while the agent was                  position on
  *   down                                 every message
- * quotes the message     —              replyTo on       —
- *   answered                             every reply
- * posts a redelivered    — (cannot)      key on every     —
+ * quotes the message     —              replyTo on every  replyTo on the    — (it threads    —
+ *   answered                             reply            first part      the reply)
+ * posts a redelivered    — (cannot)      key on every     — (cannot)       — (cannot)       —
  *   reply once                           reply
- * notices a reaction     as a note,     as a note,       —
- *   on the agent's own   told at the    told at the
- *   message              next turn      next turn
- * holds a live,          —              liveReply(),     —
+ * notices a reaction     as a note,      as a note,       —               —               —
+ *   on the agent's own   told at the     told at the
+ *   message              next turn       next turn
+ * holds a live,          —              liveReply(),      —               —               —
  *   replaceable message
  *
  * What the core owes a channel: every reply carries a `key` that stays the same
@@ -54,7 +54,11 @@
 
 /** A message on its way in. */
 export interface InboundMessage {
-	/** Stable chat identifier within the transport (e.g. Telegram chat id). */
+	/**
+	 * Stable chat identifier within the transport (a Telegram chat id, a Slack channel id), and where
+	 * the reply must land when that is narrower than the chat: a Discord thread's own id, a Telegram
+	 * forum topic as `<chat>:<thread>`, a Slack thread as `<channel>:<ts>`.
+	 */
 	chatId: string;
 	/** Transport-native message id; used as the durable requestId, so redeliveries dedupe. */
 	messageId: string;
@@ -114,7 +118,7 @@ export interface LiveReply {
 }
 
 export interface Transport {
-	/** "cli" | "discord" | "apron" — prefixes the durable requestId. */
+	/** "cli" | "discord" | "apron" | "telegram" | "slack" — prefixes the durable requestId. */
 	readonly name: string;
 	/**
 	 * What the model should know about this channel, told to it each turn: how replies render,

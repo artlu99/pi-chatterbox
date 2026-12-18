@@ -3,9 +3,10 @@
  * in-process fakes — a fake Z.ai (Anthropic Messages SSE on `ZAI_ANTHROPIC_BASE_URL`), a fake
  * Discord (REST and gateway WebSocket on one port, reached via `DISCORD_API_BASE`; the
  * gateway URL comes from the fake's `/gateway/bot` answer), a fake Apron (the WebSocket at `/ws`
- * and the upload write URL, on one port, reached via `APRON_URL`), and a fake PocketTTS.
- * Everything between them is the production stack: discord.js, the durable journal, the
- * memory pipeline, the delivery sweep.
+ * and the upload write URL, on one port, reached via `APRON_URL`), a fake Telegram (the Bot API on
+ * one port, reached via `TELEGRAM_API_BASE`), a fake Slack (the Web API, the file host and Socket
+ * Mode on one port, reached via `SLACK_API_BASE`), and a fake PocketTTS. Everything between them is
+ * the production stack: discord.js, the durable journal, the memory pipeline, the delivery sweep.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -506,6 +507,302 @@ export class FakeApron {
 	}
 }
 
+export const TELEGRAM_BOT_ID = 700000001; // Telegram ids are small integers: ones past 2^53 could not be sent as numbers
+export const TELEGRAM_OWNER_ID = "700000002";
+export const TELEGRAM_STRANGER_ID = "700000003";
+/** A group the bot is listed in: every message there is answered, and it is where other channels' replies are mirrored. */
+export const TELEGRAM_CHAT = "-1009000000001";
+export const SLACK_BOT_ID = "U900000000000000001";
+/** A channel the bot is listed in: every message there is answered, and it is where other channels' replies are mirrored. */
+export const SLACK_CHANNEL = "C9000000000000001";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A message, as Telegram delivers one to a bot. */
+export interface TelegramUpdate {
+	update_id: number;
+	message: Record<string, unknown>;
+}
+
+/**
+ * Fake Telegram: the Bot API on one port, as far as the transport goes. The token is in the address;
+ * `getMe` answers; `getUpdates` is long polling over a store that behaves as Telegram's does — an
+ * update is confirmed by the next call with a higher offset, `offset=-1` returns only the newest and
+ * forgets the rest, and nothing is held longer than a poll waits; `sendMessage`, `sendChatAction` and
+ * `sendVoice` (multipart) record what the bot sends and insist on what the real API insists on. The
+ * test pushes updates in with `sendUpdate`. With `denyToken`, every call is answered 401, as Telegram
+ * answers a token it does not know.
+ */
+export class FakeTelegram {
+	readonly server: Server;
+	readonly port!: number;
+	readonly sent: Array<{ chat_id: string; text: string; reply_to?: number }> = [];
+	readonly actions: Array<{ chat_id: string; action: string }> = [];
+	readonly voices: Array<{ chat_id: string; reply_to?: number; duration?: string; contentType: string; filename: string; bytes: Buffer }> = [];
+	signIns = 0;
+	/** What Telegram holds for the bot, oldest first: unconfirmed updates. */
+	pending: TelegramUpdate[] = [];
+	private next = 1;
+	private nextMessage = 500;
+	private readonly denyToken: boolean;
+	/** Long polls in flight, so a close ends them at once. */
+	private readonly polls = new Set<() => void>();
+
+	constructor(options: { denyToken?: boolean } = {}) {
+		this.denyToken = options.denyToken ?? false;
+		this.server = createServer((req, res) => void this.handle(req, res));
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		for (const end of this.polls) end();
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+
+	/** A message from `from` (a numeric user id) in `chat`, held for the bot. Returns its update id. */
+	sendUpdate(
+		from: string | number,
+		text: string,
+		chat: { id: string | number; type: string } = { id: TELEGRAM_OWNER_ID, type: "private" },
+		extra: Record<string, unknown> = {},
+	): number {
+		const update_id = this.next++;
+		this.pending.push({
+			update_id,
+			message: {
+				message_id: 100 + update_id,
+				from: { id: Number(from), is_bot: false, username: `user${from}`, first_name: "Owner" },
+				chat: { id: Number(chat.id), type: chat.type },
+				text,
+				date: 1_700_000_000,
+				...extra,
+			},
+		});
+		return update_id;
+	}
+
+	/** For a person driving the bot by hand against `bun run fakes`: speak into the fake. */
+	private said(res: ServerResponse, url: URL): void {
+		const q = url.searchParams;
+		const chat = q.get("chat") ? { id: q.get("chat")!, type: q.get("type") ?? "supergroup" } : undefined;
+		json(res, 200, { ok: true, update_id: this.sendUpdate(q.get("from") ?? TELEGRAM_OWNER_ID, q.get("text") ?? "", chat ?? undefined) });
+	}
+
+	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const url = new URL(req.url ?? "/", "http://e2e.local");
+		if (url.pathname === "/say") return this.said(res, url); // by hand: /say?text=hi[&from=<id>][&chat=<id>&type=supergroup]
+		const match = /\/bot([^/]+)\/(\w+)$/.exec(url.pathname);
+		if (!match) return json(res, 404, { ok: false, error_code: 404, description: "Not Found" });
+		const method = match[2]!;
+		if (this.denyToken) return json(res, 401, { ok: false, error_code: 401, description: "Unauthorized" });
+		// A JSON body carries an object field as an object; multipart carries it as a JSON string.
+		let params: Record<string, unknown> = {};
+		const quotedOf = (): number | undefined => {
+			const q = params.reply_parameters;
+			return (typeof q === "string" ? (JSON.parse(q) as { message_id: number }) : (q as { message_id: number } | undefined))?.message_id;
+		};
+		let file: { contentType: string; filename: string; bytes: Buffer } | undefined;
+		if (req.method === "POST") {
+			if (String(req.headers["content-type"] ?? "").startsWith("multipart/form-data")) {
+				for (const [key, value] of (await readForm(req)).entries()) {
+					if (value instanceof File) file = { contentType: value.type, filename: value.name, bytes: Buffer.from(await value.arrayBuffer()) };
+					else params[key] = value;
+				}
+			} else params = JSON.parse((await readBody(req)).toString("utf8") || "{}") as typeof params;
+		} else params = Object.fromEntries(url.searchParams);
+		switch (method) {
+			case "getMe":
+				this.signIns++;
+				return json(res, 200, { ok: true, result: { id: TELEGRAM_BOT_ID, is_bot: true, username: "juno-e2e", first_name: "Juno", can_read_all_group_messages: true } });
+			case "getUpdates": {
+				const offset = Number(params.offset ?? 0);
+				if (offset === -1) {
+					const newest = this.pending.at(-1);
+					this.pending = newest ? [newest] : [];
+					return json(res, 200, { ok: true, result: newest ? [newest] : [] });
+				}
+				if (offset > 0) this.pending = this.pending.filter((update) => update.update_id >= offset);
+				// Held updates answer at once; an empty store waits, about as long as asked (two seconds at most).
+				const deadline = Date.now() + Math.min(2, Math.max(0, Number(params.timeout ?? 0))) * 1000;
+				let end = () => {};
+				const ended = new Promise<void>((resolve) => (end = resolve));
+				this.polls.add(end);
+				try {
+					while (!this.pending.length && Date.now() < deadline) await Promise.race([sleep(10), ended]);
+				} finally {
+					this.polls.delete(end);
+				}
+				return json(res, 200, { ok: true, result: this.pending });
+			}
+			case "sendMessage": {
+				const text = String(params.text ?? "");
+				if (params.chat_id === undefined || !text.trim()) return json(res, 400, { ok: false, error_code: 400, description: "Bad Request: message text is empty" });
+				if (text.length > 4096) return json(res, 400, { ok: false, error_code: 400, description: "Bad Request: message is too long" });
+				const quoted = quotedOf();
+				this.sent.push({ chat_id: String(params.chat_id), text, ...(quoted !== undefined ? { reply_to: quoted } : {}) });
+				return json(res, 200, { ok: true, result: { message_id: ++this.nextMessage } });
+			}
+			case "sendChatAction":
+				if (!params.action) return json(res, 400, { ok: false, error_code: 400, description: "Bad Request: action parameter is required" });
+				this.actions.push({ chat_id: String(params.chat_id), action: String(params.action) });
+				return json(res, 200, { ok: true, result: true });
+			case "sendVoice": {
+				if (!file || file.contentType !== "audio/ogg" || !file.bytes.subarray(0, 4).equals(Buffer.from("OggS"))) {
+					return json(res, 400, { ok: false, error_code: 400, description: "Bad Request: voice must be an OGG file encoded with OPUS" });
+				}
+				const quoted = quotedOf();
+				this.voices.push({
+					chat_id: String(params.chat_id),
+					...(quoted !== undefined ? { reply_to: quoted } : {}),
+					...(params.duration ? { duration: String(params.duration) } : {}),
+					contentType: file.contentType,
+					filename: file.filename,
+					bytes: file.bytes,
+				});
+				return json(res, 200, { ok: true, result: { message_id: ++this.nextMessage } });
+			}
+			default:
+				return json(res, 404, { ok: false, error_code: 404, description: `Bad Request: method ${method} not found` });
+		}
+	}
+}
+
+/**
+ * Fake Slack on one port: the Web API under `/api/` (a bot token for everything but
+ * `apps.connections.open`, which takes the app-level token; the socket address it returns is this
+ * server's own `/ws`), the file host at `/upload/<id>` (the bytes, with no token), and Socket Mode
+ * itself — every connection is greeted with `hello`, and the test pushes Events API frames in with
+ * `sendEvent`, each in an envelope the bot must acknowledge. With `denyTokens`, both tokens are
+ * refused with `invalid_auth`.
+ */
+export class FakeSlack {
+	readonly server: Server;
+	readonly port!: number;
+	readonly posted: Array<{ channel: string; thread_ts?: string; text?: string; blocks?: unknown; files?: Array<{ id: string }> }> = [];
+	readonly uploads: Array<{ contentType: string; bytes: Buffer }> = [];
+	/** The envelopes the bot acknowledged, in order. */
+	readonly acked: string[] = [];
+	signIns = 0;
+	opens = 0;
+	private readonly wss = new WebSocketServer({ noServer: true });
+	private socket: WebSocket | null = null;
+	private envelopes = 0;
+	private stamps = 0;
+	private files = 0;
+	private readonly denyTokens: boolean;
+
+	constructor(options: { denyTokens?: boolean } = {}) {
+		this.denyTokens = options.denyTokens ?? false;
+		this.server = createServer((req, res) => void this.handle(req, res));
+		this.server.on("upgrade", (req, socket, head) => this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req)));
+		this.wss.on("connection", (ws) => {
+			this.socket = ws;
+			this.opens++;
+			ws.send(JSON.stringify({ type: "hello", connection_info: { app_id: "A-e2e", team_id: "T-e2e", user_id: SLACK_BOT_ID } }));
+			ws.on("message", (data) => {
+				const frame = JSON.parse(String(data)) as { envelope_id?: string; type?: string };
+				if (frame.envelope_id) this.acked.push(frame.envelope_id);
+			});
+			ws.on("close", () => {
+				if (this.socket === ws) this.socket = null;
+			});
+		});
+	}
+
+	start(): Promise<void> {
+		return new Promise((resolve) => this.server.listen(0, "127.0.0.1", () => {
+			(this as { port: number }).port = (this.server.address() as { port: number }).port;
+			resolve();
+		}));
+	}
+
+	close(): Promise<void> {
+		this.socket?.terminate();
+		this.socket = null;
+		return new Promise((resolve) => this.server.close(() => resolve()));
+	}
+
+	/** An Events API frame to the bot, as Slack sends one. Returns its envelope id. */
+	sendEvent(event: Record<string, unknown>): string {
+		const envelope_id = `ev-${++this.envelopes}`;
+		this.socket?.send(JSON.stringify({ type: "events_api", envelope_id, payload: { type: "event_callback", event } }));
+		return envelope_id;
+	}
+
+	/** Slack telling the bot its socket is about to close and a fresh one is wanted. */
+	disconnect(reason = "refresh"): void {
+		this.socket?.send(JSON.stringify({ type: "disconnect", reason }));
+	}
+
+	/** For a person driving the bot by hand against `bun run fakes`: speak into the fake. */
+	private said(res: ServerResponse, url: URL): void {
+		const q = url.searchParams;
+		const channel = q.get("channel") ?? SLACK_CHANNEL;
+		const envelope_id = this.sendEvent({
+			type: "message",
+			channel_type: channel.startsWith("D") ? "im" : "channel",
+			user: q.get("user") ?? OWNER_ID,
+			channel,
+			text: q.get("text") ?? "",
+			ts: String(Number(q.get("ts") ?? Date.now() / 1000)),
+			...(q.get("thread_ts") ? { thread_ts: q.get("thread_ts")! } : {}),
+		});
+		json(res, 200, { ok: true, envelope_id });
+	}
+
+	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const url = new URL(req.url ?? "/", "http://e2e.local");
+		if (url.pathname === "/say") return this.said(res, url); // by hand: /say?text=hi[&channel=D…|C…][&user=<id>][&thread_ts=<ts>]
+		if (req.method === "POST" && url.pathname.startsWith("/upload/")) {
+			// The file host: the address is signed for the one file and needs no token.
+			this.uploads.push({ contentType: String(req.headers["content-type"]), bytes: await readBody(req) });
+			res.writeHead(200);
+			res.end("OK");
+			return;
+		}
+		const method = url.pathname.replace(/^.*\/api\//, "");
+		const token = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+		const tokenOk = method === "apps.connections.open" ? token.startsWith("xapp-") : token.startsWith("xoxb-");
+		if (this.denyTokens || !tokenOk) return json(res, 200, { ok: false, error: "invalid_auth" });
+		let body: { [key: string]: unknown } = {};
+		if (req.method === "POST") {
+			const raw = (await readBody(req)).toString("utf8");
+			body = String(req.headers["content-type"] ?? "").startsWith("application/x-www-form-urlencoded")
+				? Object.fromEntries(new URLSearchParams(raw)) as Record<string, string>
+				: (JSON.parse(raw || "{}") as Record<string, unknown>);
+		}
+		switch (method) {
+			case "auth.test":
+				this.signIns++;
+				return json(res, 200, { ok: true, url: "https://e2e.slack.com/", team: "E2E", team_id: "T-e2e", user: "juno-e2e", user_id: SLACK_BOT_ID });
+			case "apps.connections.open":
+				return json(res, 200, { ok: true, url: `ws://127.0.0.1:${this.port}/ws`, team_id: "T-e2e" });
+			case "chat.postMessage":
+				if (!body.channel) return json(res, 200, { ok: false, error: "channel_not_found" });
+				this.posted.push({ ...body } as (typeof this.posted)[number]);
+				return json(res, 200, { ok: true, channel: body.channel, ts: `1700000000.${String(++this.stamps).padStart(6, "0")}` });
+			case "files.getUploadURLExternal": {
+				if (!body.filename || !/^\d+$/.test(String(body.length ?? ""))) return json(res, 200, { ok: false, error: "invalid_arguments" });
+				const id = `F${String(++this.files).padStart(6, "0")}`;
+				return json(res, 200, { ok: true, upload_url: `http://127.0.0.1:${this.port}/upload/${id}`, file_id: id });
+			}
+			case "files.completeUploadExternal": {
+				const list = JSON.parse(String(body.files ?? "[]")) as Array<{ id: string }>;
+				if (!list.length) return json(res, 200, { ok: false, error: "invalid_arguments" });
+				return json(res, 200, { ok: true, files: list.map((file) => ({ id: file.id })) });
+			}
+			default:
+				return json(res, 404, { ok: false, error: "unknown_method" });
+		}
+	}
+}
+
 /** Fake PocketTTS: POST /tts answered with a short WAV; the spoken text is recorded. */
 export class FakeTts {
 	readonly server: Server;
@@ -657,9 +954,14 @@ export interface BotOptions {
 	profile: string;
 	/** Fake Z.ai port; unset only when the scenario keeps the compactor away from the network. */
 	modelPort?: number;
-	discordPort: number;
+	/** Fake Discord port; unset runs without Discord. */
+	discordPort?: number;
 	/** Fake Apron port; unset runs without Apron. */
 	apronPort?: number;
+	/** Fake Telegram port; unset runs without Telegram. */
+	telegramPort?: number;
+	/** Fake Slack port; unset runs without Slack. */
+	slackPort?: number;
 	/** Fake PocketTTS URL; unset or "" runs voice-off. */
 	ttsUrl?: string;
 	/** Extra env for the child, merged last — MODEL, COMPACTOR_MODEL, VENICE_*, … */
@@ -685,11 +987,20 @@ export function spawnBot(options: BotOptions): Bot {
 		DISCORD_BOT_TOKEN: "e2e-fake-token",
 		DISCORD_ALLOWED_USER_IDS: OWNER_ID,
 		DISCORD_ALLOWED_CHANNEL_IDS: "", // DM mode: no privileged intent needed
-		DISCORD_API_BASE: `http://127.0.0.1:${options.discordPort}`,
+		DISCORD_API_BASE: options.discordPort ? `http://127.0.0.1:${options.discordPort}` : "",
 		APRON_URL: options.apronPort ? `ws://127.0.0.1:${options.apronPort}/ws` : "",
 		APRON_TOKEN: options.apronPort ? "e2e-apron-token" : "",
 		APRON_ALLOWED_USER_IDS: options.apronPort ? OWNER_ID : "",
 		APRON_ROOM_IDS: options.apronPort ? "general" : "",
+		TELEGRAM_API_BASE: options.telegramPort ? `http://127.0.0.1:${options.telegramPort}` : "",
+		TELEGRAM_BOT_TOKEN: options.telegramPort ? "e2e-telegram-token" : "",
+		TELEGRAM_ALLOWED_USER_IDS: options.telegramPort ? TELEGRAM_OWNER_ID : "",
+		TELEGRAM_CHAT_IDS: options.telegramPort ? TELEGRAM_CHAT : "", // listed-chat mode, so there is somewhere to mirror to
+		SLACK_API_BASE: options.slackPort ? `http://127.0.0.1:${options.slackPort}/api` : "",
+		SLACK_BOT_TOKEN: options.slackPort ? "xoxb-e2e" : "",
+		SLACK_APP_TOKEN: options.slackPort ? "xapp-e2e" : "",
+		SLACK_ALLOWED_USER_IDS: options.slackPort ? OWNER_ID : "",
+		SLACK_CHANNEL_IDS: options.slackPort ? SLACK_CHANNEL : "", // listed-channel mode, so there is somewhere to mirror to
 		POCKET_TTS_URL: options.ttsUrl ?? "",
 		TTS_VOICE: "",
 		TTS_VOICE_DIR: "",
@@ -720,7 +1031,12 @@ export function spawnBot(options: BotOptions): Bot {
 		},
 		async stop(timeoutMs = 45_000): Promise<number> {
 			child.kill("SIGTERM");
-			const result = await Promise.race([exited.then((code) => ({ code })), new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), timeoutMs))]);
+			// The timer is cleared once the race settles: left behind, it kept the test process alive for its whole length.
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeout = new Promise<"timeout">((resolve) => {
+				timer = setTimeout(() => resolve("timeout"), timeoutMs);
+			});
+			const result = await Promise.race([exited.then((code) => ({ code })), timeout]).finally(() => clearTimeout(timer));
 			if (result === "timeout") {
 				child.kill("SIGKILL");
 				throw new Error(`bot did not exit within ${timeoutMs} ms of SIGTERM:\n${output}`);

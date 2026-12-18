@@ -4,8 +4,12 @@ import { wavToMp3 } from "../audio.js";
 import { OWN_MESSAGES_KEPT, reactionNote } from "../notes.js";
 import { planReplay, REPLAY_WINDOW_MS } from "../replay.js";
 import { allowlist, idList } from "./allow.js";
+import { openSocket, type Socket } from "./socket.js";
 import { Typing } from "./typing.js";
 import type { InboundMessage, LiveReply, OutboundReply, Transport } from "./types.js";
+
+/** The piece of a WebSocket the Apron transport uses; tests inject a fake (`src/transport/socket.ts`). */
+export type ApronSocket = Socket;
 
 /** The protocol's error codes the transport acts on (PROTOCOL.md §1.1). */
 const DENIED = -32001;
@@ -21,23 +25,6 @@ const utf8 = new TextEncoder();
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 /** What a named request is for: twelve characters of SHA-256 over its method, its params, and anything else that makes it this operation. */
 const digest = (method: string, params: unknown, words: string): string => createHash("sha256").update(JSON.stringify([method, params, words])).digest("base64url").slice(0, 12);
-
-/** The piece of a WebSocket the transport uses; tests inject a fake. */
-export interface ApronSocket {
-	send(data: string): void;
-	close(): void;
-	/** `data` is the frame's text for "message", empty for the other two. */
-	on(event: "message" | "close" | "error", listener: (data: string) => void): void;
-}
-
-const openSocket = (url: string): ApronSocket => {
-	const ws = new WebSocket(url);
-	return {
-		send: (data) => void ws.send(data),
-		close: () => ws.close(),
-		on: (event, listener) => ws.addEventListener(event, ((e: { data?: unknown }) => listener(String(e.data ?? ""))) as EventListener),
-	};
-};
 
 /** A `message` notification's params, as far as the transport reads them. */
 export interface ApronMessage {

@@ -1,6 +1,6 @@
 # pi-chatterbox
 
-A personal agent that lives in your Apron or Discord. You message, it answers with
+A personal agent that lives in your Discord, Apron, Telegram or Slack. You message, it answers with
 its own voice and remembers everything you have ever told it.
 
 It runs on your machine, under your API keys. There is no service in the middle:
@@ -94,7 +94,8 @@ For a terminal try-out without Discord: `CHANNEL=cli` — you get the same agent
 in your shell, plus two inspection commands: `/prompt` (what the model is
 told) and `/memory` (what it currently remembers).
 
-`CHANNEL` names one channel or several (`"discord,apron"`); unset, it is `cli`.
+`CHANNEL` names one channel (`discord`, `apron`, `telegram`, `slack`, `cli`) or several
+(`"discord,apron"`); unset, it is `cli`.
 
 `bun run start` is the same command in watch mode — a change under `src/`
 restarts the bot — for an interactive terminal only: its watcher also restarts
@@ -125,12 +126,15 @@ config error — fails the unit, so a dead bot never looks `active`.
 - Secrets: on instabox the unit sources `/run/instabox/secrets/env` —
   placeholder values that the outbound proxy swaps in transit — through a
   shell, because systemd's `EnvironmentFile=` cannot parse its `export `
-  lines. Tokens that travel in a WebSocket frame (`DISCORD_BOT_TOKEN`,
-  `APRON_TOKEN`) cannot ride that proxy and stay in `.env`.
+  lines. Tokens that travel in a WebSocket frame or a call's address
+  (`DISCORD_BOT_TOKEN`, `APRON_TOKEN`, `TELEGRAM_BOT_TOKEN`,
+  `SLACK_APP_TOKEN`) cannot ride that proxy and stay in `.env`.
 
 Multiple independent copies on one machine are supported — one systemd instance
-per checkout — but each must keep its own Discord channels, Apron rooms and
-user lists; two agents answering the same chat is loud and wrong.
+per checkout — but each must keep its own Discord channels, Apron rooms,
+Telegram chats, Slack channels and user lists; two agents answering the same
+chat is loud and wrong, and Telegram refuses a bot token polled by two
+processes outright.
 `CONTRIBUTING.md` says what else is and is not isolated between copies.
 
 ## How to talk to it
@@ -158,6 +162,18 @@ user lists; two agents answering the same chat is loud and wrong.
   same way, with one limit: Discord only reports reactions on messages
   the bot still has in memory, so one on a reply from before its last
   restart is not seen.
+- **Telegram and Slack, the same way.** `CHANNEL=telegram`, `CHANNEL=slack`,
+  or any of them together. Telegram needs a bot token from @BotFather and
+  `TELEGRAM_ALLOWED_USER_IDS`; Slack needs the app's bot token, an
+  app-level token (Socket Mode, so no public address) and
+  `SLACK_ALLOWED_USER_IDS`. Both answer your DMs and, in groups and
+  channels, only a message that @mentions them — unless you list the chats
+  or channels they live in (`TELEGRAM_CHAT_IDS`, `SLACK_CHANNEL_IDS`),
+  where every message is answered. A voice reply is a voice note on
+  Telegram and an MP3 file on Slack. Slack renders Markdown and answers a
+  thread in that thread; Telegram shows text exactly as written, so
+  Markdown is visible there. Neither notices reactions or shows a running
+  trace, and Slack has no typing indicator to show.
 - On Apron you can watch it think: while a turn runs, one message from the bot
   quotes yours and streams the model's reasoning, then becomes the reply —
   voice included — with nothing of the reasoning left behind. A client too
@@ -185,8 +201,10 @@ user lists; two agents answering the same chat is loud and wrong.
   again; and if the voice upload fails *after* Discord accepted it (a lost
   acknowledgement), the text goes out alongside the voice bubble. Both are the
   honest price of never silently losing a reply.
-- **Messages sent while it is down never reach it.** Discord does not replay
-  history to a bot that was offline, and after a restart the bot deliberately
+- **Messages sent while it is down never reach it.** Discord, Telegram and
+  Slack do not replay history to a bot that was offline (Telegram keeps what
+  arrived for a day, and the bot drops it when it starts, on purpose), and
+  after a restart the bot deliberately
   shows *offline* until its memory has caught up — it would rather be honestly
   unavailable than reachable and slow. If you wrote during a restart and got
   no answer, send it again. Apron is the exception: it keeps a log, so after
@@ -203,10 +221,12 @@ user lists; two agents answering the same chat is loud and wrong.
 - **Plaintext at rest.** Chats live in a local SQLite file; anyone with the
   machine's disk can read them.
 - **Best verified against fakes.** The whole live path is tested end to end,
-  but against fake Discord/Apron/model/TTS servers. The Apron transport was
-  also exercised live against apron-go/11 (sign-in, posts, an MP3 voice upload,
-  catch-up after a drop, a reaction on its own message); a long-lived real Discord session and a real wallet
-  purchase remain the least-exercised paths.
+  but against fake Discord/Apron/Telegram/Slack/model/TTS servers. The
+  Apron transport was also exercised live against apron-go/11 (sign-in,
+  posts, an MP3 voice upload, catch-up after a drop, a reaction on its own
+  message); a long-lived real Discord session and a real wallet purchase
+  remain the least-exercised paths. Telegram has been live since
+  2026-12-18 — DMs and voice notes; Slack has only ever talked to its fakes.
 - **A channel that is down misses a reply.** With several channels, only the
   channel a reply was asked on gets it retried; the other channel gets one
   attempt, and a failure there is logged and let go.

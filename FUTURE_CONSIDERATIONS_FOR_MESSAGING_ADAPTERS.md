@@ -1,7 +1,8 @@
 # Future considerations for messaging adapters
 
-Status: notes for a discussion, 2026-12-15. Nothing here is built, and nothing here is decided —
-the open calls are listed at the end. Written after reading Apron's spec (docs cached in
+Status: notes for a discussion, 2026-12-15, brought up to date 2026-12-18. Telegram and Slack are
+built (CONTRIBUTING.md → Transports), and most of the primitives below exist in some shape; the
+open calls are still listed at the end, with what was taken by default while building. Written after reading Apron's spec (docs cached in
 `/tmp/apron/`) against the four transports in `src/transport/`. Companion to `TODO.md`
 ("TG / Slack", "Apron chat replaces Discord").
 
@@ -173,7 +174,8 @@ away. The outbound acknowledgement is not). Inbound attachments and voice notes 
 ## Platform matrix
 
 Discord and Apron columns were checked against the code and the spec today. Telegram and
-Slack columns are from memory of their API docs — verify when those adapters get built.
+Slack columns were checked against their API docs and two open-source connectors that run against
+the real services when the adapters were built (2026-12-18), and not yet against the services themselves.
 
 | | Discord | Telegram | Slack | Apron |
 |---|---|---|---|---|
@@ -214,8 +216,11 @@ stay readable in one screen.
 
 1. Four doors or one agent with four doors (section above).
 2. Platforms without a real voice bubble (Slack, Apron): voice-first, text with audio
-   attached, or text only?
-3. Slack: answer in the thread or in the channel? Apron: which room(s), and every message or
+   attached, or text only? — Apron: the owner chose audio only (2026-12-17). Slack followed that
+   precedent by default (2026-12-18), the owner's to flip.
+3. Slack: answer in the thread or in the channel? — taken by default (2026-12-18): where the
+   question was asked, a thread's in its thread and a top-level one top-level; the owner's to flip.
+   Apron: which room(s), and every message or
    mentions only?
 4. Should replies quote the triggering message everywhere, or only in busy rooms?
 5. Formatting: the model writes each platform's dialect (today's approach; fragile on Slack
