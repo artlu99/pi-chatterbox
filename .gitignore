@@ -4,3 +4,6 @@ data/
 workspace/
 *.log
 /.private
+# Voice-clone files live outside the repo (pocket-tts voices dir): a working-tree snapshot captured the old tensors/ once, 115 MB of .git
+*.safetensors
+tensors/
