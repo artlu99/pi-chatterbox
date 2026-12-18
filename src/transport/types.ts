@@ -25,9 +25,9 @@
  *   answered                             every reply
  * posts a redelivered    — (cannot)      key on every     —
  *   reply once                           reply
- * notices a reaction     —              as a message     —
- *   on the agent's own                   (no quote)
- *   message
+ * notices a reaction     — (the seam     as a note,       —
+ *   on the agent's own     is ready)      told at the
+ *   message                              next turn
  * holds a live,          —              — (liveReply is declared, nobody implements it yet)
  *   replaceable message
  *
@@ -39,9 +39,11 @@
  * What a channel owes the core: `deliver` settles a reply in whatever shape the
  * channel can — never nothing, unless the channel itself is broken — and
  * `send`/`deliver` reject when a message did not go out. Something that is not
- * a message may still be handed over as one (Apron: a reaction on the agent's
- * own message), under an id that is no message's and with no `position`: the
- * reply to it then quotes nothing, and it is never replayed. The model is never
+ * a message may still be handed over as one, flagged `note` (Apron: a reaction
+ * on the agent's own message): the core registers it and puts it in front of
+ * the agent's next turn, wherever that comes from — it starts no turn, is owed
+ * no reply, shows no typing and is never replayed. `reactionNote`
+ * (src/notes.ts) writes its line, the same on every channel. The model is never
  * told which channel a message came from (owner decision, 2026-12-17): it holds
  * one conversation, wherever it is held.
  */
@@ -61,6 +63,14 @@ export interface InboundMessage {
 	 * restart can replay what arrived while it was down (src/replay.ts).
 	 */
 	position?: string;
+	/**
+	 * Not something to answer but something to know: the agent is told `text` at its next turn, in
+	 * front of that turn's message, and nothing else happens — no turn, no reply, no typing, never a
+	 * replay. A channel sets it for a reaction put on a message of the agent's own (Apron today).
+	 * `messageId` then names what the note is about, so a later note about the same thing from the
+	 * same user replaces it, and an empty `text` takes it back.
+	 */
+	readonly note?: true;
 }
 
 /**

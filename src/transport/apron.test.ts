@@ -46,40 +46,34 @@ test("classify: refuses the agent's own echo, edits, other rooms, strangers, del
 	assert.ok(classify(post(OWNER, "hi", { from: { user_id: OWNER, name: "Owner" } }), allow).ok);
 });
 
-test("classifyReaction: an allowed user's emoji on the agent's own message is for the agent, saying what was reacted to", () => {
+test("classifyReaction: an allowed user's emoji on the agent's own message becomes a note for the agent, saying what was reacted to", () => {
 	const record = react(OWNER, "501", ["👍️", "🎉", "👍️"]); // as the server stores them: fully qualified
-	const verdict = classifyReaction(record, allow, "The capital of France is **Paris**.\nIt has been so since 508.");
-	assert.deepEqual(verdict, {
+	assert.deepEqual(classifyReaction(record, allow, "The capital of France is **Paris**.\nIt has been so since 508."), {
 		ok: true,
 		message: {
 			chatId: "general",
-			messageId: `r${record.log_id}`, // the change's own id, never a message's — and no position: a reaction is nothing to replay
+			messageId: "r501", // what the note is about — the agent's message — so the set's later changes replace it
 			userId: OWNER,
 			username: "OWNER-1",
 			text: '(OWNER-1 reacted 👍 🎉 to your message: "The capital of France is **Paris**. It has been so since 508.")',
+			note: true, // told at the agent's next turn: no turn, no reply, and no position, for it is never replayed
 		},
 	});
-	// A long message is quoted to one shortened line: its first 160 characters.
-	const long = classifyReaction(react(OWNER, "501", ["👍"]), allow, "first line\n" + "word ".repeat(100));
-	assert.ok(long.ok);
-	assert.equal(long.message.text, `(OWNER-1 reacted 👍 to your message: "first line ${"word ".repeat(29)}word…")`);
-	// Audio whose words were not written down: the message is the agent's, what it said is not known.
-	const unheard = classifyReaction(react(OWNER, "501", ["👍"]), allow, "");
-	assert.ok(unheard.ok);
-	assert.equal(unheard.message.text, "(OWNER-1 reacted 👍 to an earlier message of yours)");
 	// A user with no display name goes by its id.
 	const nameless = classifyReaction({ ...record, reactions: [{ from: { user_id: OWNER }, emojis: ["👍"] }] }, allow, "");
 	assert.ok(nameless.ok && nameless.message.username === OWNER && nameless.message.text.startsWith(`(${OWNER} reacted 👍 `));
+	// An emptied set is an empty note about the same message: the core takes the earlier note back.
+	const emptied = classifyReaction(react(OWNER, "501", []), allow, "");
+	assert.ok(emptied.ok && emptied.message.messageId === "r501" && emptied.message.text === "");
 });
 
-test("classifyReaction: refuses a stranger, another room, the agent's own reaction, a removal, someone else's message and an incomplete record", () => {
+test("classifyReaction: refuses a stranger, another room, the agent's own reaction, someone else's message and an incomplete record", () => {
 	assert.deepEqual(classifyReaction(react(STRANGER, "501", ["👍"]), allow, ""), { ok: false, reason: "user not allowed" });
 	assert.deepEqual(classifyReaction({ ...react(OWNER, "501", ["👍"]), room_id: "random" }, allow, ""), { ok: false, reason: "room not allowed" });
 	assert.deepEqual(classifyReaction(react(ME, "501", ["👍"]), allow, ""), { ok: false, reason: "own reaction" });
-	assert.deepEqual(classifyReaction(react(OWNER, "501", ["👍"]), allow, undefined), { ok: false, reason: "not the agent's message" });
-	assert.deepEqual(classifyReaction(react(OWNER, "501", []), allow, ""), { ok: false, reason: "taken away" }, "taking emoji away is not an event");
-	// Without a log id there is no durable id for the turn.
-	assert.equal(classifyReaction({ ...react(OWNER, "501", ["👍"]), log_id: undefined }, allow, "").ok, false);
+	assert.deepEqual(classifyReaction(react(OWNER, "501", []), allow, undefined), { ok: false, reason: "not the agent's message" }, "even an emptied set is nothing on a message that is not the agent's");
+	// With no message to say what it is about, there is no note.
+	assert.equal(classifyReaction({ ...react(OWNER, "501", ["👍"]), message_id: undefined }, allow, "").ok, false);
 });
 
 /** The transport's end of a connection: what it sends is recorded; the test pushes frames in. */
@@ -316,33 +310,34 @@ test("transport: a stranger's message, the agent's own echo and an edit never re
 	await h.transport.stop();
 });
 
-test("transport: a reaction to a reply this process posted reaches the agent saying what was reacted to — a stranger's, a removal or one on anyone else's message does not", async () => {
+test("transport: a reaction to a reply this process posted is dropped off as a note, saying what was reacted to, and shows no typing — a stranger's or one on anyone else's message never is", async () => {
 	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
 	try {
 		const theirs = post(OWNER, "the owner's own message");
-		const h = harness({ server: fakeApron({ history: [theirs] }) });
+		const h = harness({ server: fakeApron({ history: [theirs] }), typingIntervalMs: 5 });
 		await h.start();
 		const socket = h.server.sockets[0]!;
 		await h.transport.deliver("general", { text: "I'm Juno.", audio: wav(), key: "a487" }); // the room carries audio only
-		const thumb = react(OWNER, "501", ["👍️"]); // the fake's first post
-		socket.receive({ method: "reactions", params: thumb });
-		assert.deepEqual(h.received, [{ chatId: "general", messageId: `r${thumb.log_id}`, userId: OWNER, username: "OWNER-1", text: '(OWNER-1 reacted 👍 to your message: "I\'m Juno.")' }]);
-		assert.equal(Object.hasOwn(h.received[0]!, "position"), false, "a reaction is nothing to replay");
+		const note = { chatId: "general", messageId: "r501", userId: OWNER, username: "OWNER-1", text: '(OWNER-1 reacted 👍 to your message: "I\'m Juno.")', note: true }; // the fake's first post is 501
+		socket.receive({ method: "reactions", params: react(OWNER, "501", ["👍️"]) });
+		assert.equal(h.received.length, 1);
+		assert.deepEqual(h.received[0], note);
 
 		await h.transport.send("general", "**Paris.**");
 		socket.receive({ method: "message", params: { ...post(ME, "**Paris.**"), message_id: "502", log_id: "502" } }); // the server echoes the agent's own post
 		socket.receive({ method: "reactions", params: react(OWNER, "502", ["🎉"]) });
 		assert.equal(h.received[1]!.text, '(OWNER-1 reacted 🎉 to your message: "**Paris.**")', "a text reply is known from its echo");
 
-		socket.receive({ method: "reactions", params: react(STRANGER, "501", ["👍️"]) });
+		// An emptied set goes through too, as an empty note about the same message: it takes the earlier one back.
 		socket.receive({ method: "reactions", params: react(OWNER, "501", []) });
+		assert.deepEqual(h.received[2], { ...note, text: "" });
+
+		socket.receive({ method: "reactions", params: react(STRANGER, "501", ["👍️"]) });
 		socket.receive({ method: "reactions", params: react(OWNER, theirs.message_id!, ["👍️"]) });
 		socket.receive({ method: "reactions", params: react(OWNER, "999", ["👍️"]) }); // no such message
-		await sleep(20);
-		assert.equal(h.received.length, 2, "a stranger's reaction, a removal, and a reaction on anyone else's message are not for the agent");
-
-		await h.transport.send("general", "glad it helped", { key: "a9", replyTo: h.received[0]!.messageId });
-		assert.equal(socket.requests("message").at(-1)!.params?.reply_to, undefined, "a reaction is not a message, so the reply quotes nothing");
+		await sleep(40);
+		assert.equal(h.received.length, 3, "a stranger's reaction, and a reaction on anyone else's message, are not for the agent");
+		assert.deepEqual(socket.requests("activity"), [], "a note starts no turn, so typing never shows");
 		await h.transport.stop();
 	} finally {
 		undo();
@@ -365,7 +360,7 @@ test("transport: a reaction to a reply posted before this start is recognised fr
 		const socket = h.server.sockets.at(-1)!; // the server is shared, so this is the new process's connection
 		socket.receive({ method: "reactions", params: react(OWNER, mine, ["👍️"]) });
 		await sleep(20);
-		assert.deepEqual(h.received.map((m) => m.text), ["(OWNER-1 reacted 👍 to an earlier message of yours)"]);
+		assert.deepEqual(h.received.map((m) => [m.messageId, m.note, m.text]), [["r501", true, "(OWNER-1 reacted 👍 to an earlier message of yours)"]]);
 		assert.deepEqual(socket.requests("history").map((r) => r.params), [{ room_id: "general", limit: 200 }]);
 		socket.receive({ method: "reactions", params: react(OWNER, theirs.message_id!, ["👍️"]) });
 		await sleep(20);

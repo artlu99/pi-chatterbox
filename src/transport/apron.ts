@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { wavToMp3 } from "../audio.js";
+import { reactionNote } from "../notes.js";
 import { planReplay, REPLAY_WINDOW_MS } from "../replay.js";
 import type { InboundMessage, OutboundReply, Transport } from "./types.js";
 
@@ -86,38 +87,32 @@ export function classify(message: ApronMessage, allow: Allow): Verdict {
 	};
 }
 
-/** The agent's own message, shortened for the line that says a reaction was put on it. */
-const snippet = (text: string): string => {
-	const chars = [...text.replace(/\s+/g, " ").trim()];
-	return chars.length > 160 ? `${chars.slice(0, 160).join("")}…` : chars.join("");
-};
-
 /**
  * Decide whether a reaction broadcast is for the agent, and shape it if so: an allowed user, in a room
- * it lives in, putting emoji on a message of the agent's own. `ownText` is that message's text — ""
- * when none was written down (a voice reply), undefined when the message is not the agent's. Taking
- * emoji away is not an event.
+ * it lives in, changing the emoji on a message of the agent's own. `ownText` is that message's text —
+ * "" when none was written down (a voice reply), undefined when the message is not the agent's.
+ * What comes out is a note (`InboundMessage.note`): told at the agent's next turn, never answered. An
+ * emptied set is an empty note, which takes the earlier one back.
  */
 export function classifyReaction(record: ApronReactions, allow: Allow, ownText: string | undefined): Verdict {
 	const set = record.reactions?.[0];
 	const from = set?.from;
-	if (!record.log_id || !record.message_id || !from) return { ok: false, reason: "incomplete" };
+	if (!record.message_id || !from) return { ok: false, reason: "incomplete" };
 	if (from.user_id === allow.me) return { ok: false, reason: "own reaction" };
 	if (!record.room_id || !allow.roomIds.includes(record.room_id)) return { ok: false, reason: "room not allowed" };
 	if (!allow.userIds.has(from.user_id)) return { ok: false, reason: "user not allowed" };
-	// The server stores each emoji fully qualified (§4.7); the variation selector is noise to a reader.
-	const emojis = [...new Set((set.emojis ?? []).map((emoji) => emoji.replace(/\uFE0F/g, "")))].filter(Boolean);
-	if (emojis.length === 0) return { ok: false, reason: "taken away" };
 	if (ownText === undefined) return { ok: false, reason: "not the agent's message" };
+	const emojis = set.emojis ?? [];
 	const username = from.name || from.user_id;
 	return {
 		ok: true,
 		message: {
 			chatId: record.room_id,
-			messageId: `r${record.log_id}`, // the change's own durable id; the `r` keeps a reply from quoting it as a message
+			messageId: `r${record.message_id}`, // what the note is about — the agent's message — so its later changes replace it
 			userId: from.user_id,
 			username,
-			text: `(${username} reacted ${emojis.join(" ")} to ${ownText ? `your message: "${snippet(ownText)}"` : "an earlier message of yours"})`,
+			text: emojis.length ? reactionNote(username, emojis, ownText) : "",
+			note: true,
 		},
 	};
 }
@@ -186,7 +181,7 @@ interface HistoryResult {
  * Apron (apron.chat): a self-hosted chat server spoken to over one WebSocket, with JSON frames in the
  * shape of JSON-RPC. The agent signs in with a token, joins its rooms, and receives every message
  * posted in them — its own included, which it ignores — and every reaction, of which it takes notice
- * only when an allowed user puts one on a message of its own.
+ * only when an allowed user changes the emoji on a message of its own.
  *
  * What the server expects of a client, and what it gives back (checked against apron-go/11):
  * ping every `server.ping` seconds, or a connection that fell silent is closed; only joined rooms are
@@ -407,9 +402,9 @@ export class ApronTransport implements Transport {
 	}
 
 	/**
-	 * A reaction broadcast: for the agent when an allowed user put emoji on a message of its own
-	 * (`classifyReaction`). Which messages are its own is what this process posted; one posted before
-	 * the last start is looked up in the room's records.
+	 * A reaction broadcast: for the agent when an allowed user changes the emoji on a message of its
+	 * own (`classifyReaction`) — a note, so nothing runs here. Which messages are its own is what this
+	 * process posted; one posted before the last start is looked up in the room's records.
 	 */
 	private reacted(record: ApronReactions): void {
 		if (this.stopped || !this.onMessage) return;
@@ -428,7 +423,7 @@ export class ApronTransport implements Transport {
 	/**
 	 * The parts of a post that say where it lands and, when it answers exactly one message of this
 	 * channel, what it answers. Apron message ids are the log positions of their creation — digits — so
-	 * a folded batch ("first..last"), a reaction ("r<log id>"), or a message of another channel, is not quoted.
+	 * a folded batch ("first..last"), or a message of another channel, is not quoted.
 	 */
 	private addressing(chatId: string, reply?: Pick<OutboundReply, "key" | "replyTo">): { room_id: string; reply_to?: { message_id: string } } {
 		return { room_id: chatId, ...(reply?.replyTo && /^\d+$/.test(reply.replyTo) ? { reply_to: { message_id: reply.replyTo } } : {}) };
@@ -620,10 +615,10 @@ export class ApronTransport implements Transport {
 		this.handOver(verdict.message);
 	}
 
-	/** One message, or one folded turn of missed ones, to the agent: typing shows until its turn ends. */
+	/** One message, or one folded turn of missed ones, to the agent: typing shows until its turn ends. A note is only dropped off: nothing runs, so nothing shows. */
 	private handOver(message: InboundMessage): void {
 		const { chatId } = message;
-		this.typingWhileWaiting(chatId);
+		if (!message.note) this.typingWhileWaiting(chatId);
 		void this.onMessage!(message).catch((error) => {
 			this.endTyping(chatId); // send() never came
 			console.error("[apron] handler failed:", error);

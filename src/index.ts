@@ -6,6 +6,7 @@ import { describeVenice, veniceMode } from "./providers.js";
 import { PocketTts, describeVoice } from "./tts.js";
 import { Forwarder } from "./forward.js";
 import { ReplayCursor, planReplay } from "./replay.js";
+import { Notes } from "./notes.js";
 import { Persona } from "./persona.js";
 import type { InboundMessage, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
@@ -148,6 +149,9 @@ async function main(): Promise<void> {
 	// A handler already running when shutdown begins finishes first, so an answer in flight is
 	// delivered (and a local command still prints) before the harness closes under it.
 	const inFlight = new Set<Promise<void>>();
+	// What a channel wants the agent to know without answering — a reaction to its own message — is told
+	// in front of the agent's next turn in that chat, and held only until then (src/notes.ts).
+	const notes = new Notes();
 	const handleMessage = (transport: Transport, msg: InboundMessage, taken?: () => void): Promise<void> => {
 		// Never rejects: a failure to reply is logged, not a fatal unhandled rejection.
 		const done: Promise<void> = handle(transport, msg, taken)
@@ -170,13 +174,22 @@ async function main(): Promise<void> {
 			return;
 		}
 		const who = msg.username ? `${msg.username}: ` : "";
-		console.log(`[${transport.name}/${msg.chatId}] ${who}${msg.text}`);
+		if (msg.note) {
+			// Nothing to answer: the agent is told at its next turn in this chat.
+			notes.register(transport, msg);
+			if (msg.text) console.log(`[${transport.name}/${msg.chatId}] ${who}${msg.text} — noted for the next turn, not answered`);
+			return;
+		}
 		const started = Date.now();
 		try {
 			// The sentinel is re-checked per turn; a flip drains pending summaries under the old
 			// compactor before swapping, so no pending message is ever built by the other provider.
 			await agent.applyModelPair();
-			await agent.ask(msg.text, requestId, async () => {
+			// What was registered since goes in front of this turn's message — taken only now, as the
+			// turn is about to be journaled, so a turn that never starts loses no note.
+			const text = notes.into(transport, msg);
+			console.log(`[${transport.name}/${msg.chatId}] ${who}${text}`);
+			await agent.ask(text, requestId, async () => {
 				// The input is in the journal from here, so a channel with a log may move its cursor past it.
 				if (msg.position) await replays.get(transport)?.advance(msg.position);
 				taken?.();

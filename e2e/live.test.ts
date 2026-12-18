@@ -315,7 +315,7 @@ test("e2e: what arrived on Apron while the agent was down is answered in one tur
 	}
 });
 
-test("e2e: a thumbs-up on the agent's own voice reply is a turn of its own — answered, quoting nothing; a stranger's, a removal and one on the owner's message are not", { timeout: 120_000 }, async () => {
+test("e2e: a thumbs-up on the agent's own voice reply on Apron is registered, not answered — the agent is told at its next turn in that room, as the set ended up; a stranger's and one on the owner's own message are nothing", { timeout: 120_000 }, async () => {
 	const profile = "e2e-reaction";
 	rmProfile(profile);
 	const model = new FakeModelServer();
@@ -326,30 +326,47 @@ test("e2e: a thumbs-up on the agent's own voice reply is a turn of its own — a
 	try {
 		await bot.waitUp();
 		await until(() => apron.signIns >= 1, "the sign-in");
-		const answers = ["I'm Juno.", "Glad it landed."];
+		const answers = ["I'm Juno.", "Cold, and getting colder.", "Warmer, they say."];
 		model.chatReply = () => answers.shift()!;
 		const asked = apron.sendRoomMessage(OWNER_ID, "what is your name?");
 		await until(() => apron.posts.length === 1 && apron.uploads.length === 1, "the voice answer");
 		assert.equal(tts.spoken.at(-1), "I'm Juno.");
 		assert.deepEqual(apron.posts[0]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }] }, "the room carries audio only: its words are nowhere on the wire");
+		const typing = apron.typing.length;
+		const voice = apron.messageIds[0]!;
 
-		// The owner's thumbs-up on that reply: one turn, told with the words that were spoken, and answered without a quote.
-		apron.sendReaction(OWNER_ID, apron.messageIds[0]!, ["👍️"]);
-		await until(() => apron.posts.length === 2 && apron.uploads.length === 2, "the answer to the thumbs-up", 30_000, () => bot.output);
-		assert.equal(model.chatRequests.length, 2, "one turn for the thumbs-up");
-		assert.match(bot.output, /\[apron\/general\] 900000000000000002: \(900000000000000002 reacted 👍 to your message: "I'm Juno\."\)\n/);
-		assert.equal(tts.spoken.at(-1), "Glad it landed.");
-		assert.deepEqual(apron.posts[1]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }] });
-		assert.equal(apron.posts[1]!.replyTo, undefined, "a reaction is not a message: the reply quotes nothing");
-		assert.match(apron.posts[1]!.requestId ?? "", /^audio-a\d+$/);
-
-		// Nothing else is the agent's to answer.
-		apron.sendReaction(STRANGER_ID, apron.messageIds[0]!, ["👍️"]);
-		apron.sendReaction(OWNER_ID, apron.messageIds[0]!, []); // taken away
-		apron.sendReaction(OWNER_ID, asked, ["👍️"]); // on the owner's own message
+		// The owner's thumbs-up on that voice reply, then a second emoji on it: registered quietly. Nothing
+		// runs, nothing is posted, nothing shows.
+		apron.sendReaction(OWNER_ID, voice, ["👍️"]);
+		apron.sendReaction(OWNER_ID, voice, ["👍️", "🎉"]);
+		// Not the agent's to know: a stranger's, and a reaction on the owner's own message.
+		apron.sendReaction(STRANGER_ID, voice, ["❤️"]);
+		apron.sendReaction(OWNER_ID, asked, ["❤️"]);
 		await new Promise((resolve) => setTimeout(resolve, 1500));
-		assert.equal(model.chatRequests.length, 2, "a stranger's reaction, a removal and a reaction on anyone else's message are no turn");
-		assert.equal(apron.posts.length, 2);
+		assert.equal(model.chatRequests.length, 1, "a note starts no turn");
+		assert.equal(apron.posts.length, 1, "and is owed no reply");
+		assert.deepEqual(apron.typing.slice(typing), [], "and shows no typing");
+		assert.match(bot.output, /\[apron\/general\] 900000000000000002: \(900000000000000002 reacted 👍 to your message: "I'm Juno\."\) — noted for the next turn, not answered\n/);
+
+		// The owner's next message in that room is the turn that is told — once, as the set ended up. Its reply answers the message and quotes it, as any reply does.
+		const next = apron.sendRoomMessage(OWNER_ID, "and the weather?");
+		await until(() => apron.posts.length === 2 && apron.uploads.length === 2, "the answer to the message", 30_000, () => bot.output);
+		assert.equal(model.chatRequests.length, 2);
+		const told = JSON.stringify(model.chatRequests[1]!.messages);
+		// In the request's JSON the quote marks inside the note are escaped; the note and the message are one input.
+		// The request is JSON, so the note's quote marks are escaped there; the note and the message are one input.
+		assert.match(told, /\(900000000000000002 reacted 👍 🎉 to your message: \\?"I'm Juno\\?\.\\?"\)\\nand the weather\?/, "the note in front of the message");
+		assert.doesNotMatch(told, /reacted ❤/, "never a stranger's, nor one on the owner's own message");
+		assert.equal(apron.posts[1]!.replyTo, next, "the reply quotes the message");
+		assert.equal(tts.spoken.at(-1), "Cold, and getting colder.");
+
+		// A thumbs-up given and taken back before the next turn is never told.
+		apron.sendReaction(OWNER_ID, voice, ["❤️"]);
+		apron.sendReaction(OWNER_ID, voice, []);
+		apron.sendRoomMessage(OWNER_ID, "and tomorrow?");
+		await until(() => apron.posts.length === 3, "the last answer", 30_000, () => bot.output);
+		assert.equal(model.chatRequests.length, 3);
+		assert.doesNotMatch(JSON.stringify(model.chatRequests[2]!.messages), /reacted ❤/, "the note was taken back");
 		const code = await bot.stop();
 		assert.equal(code, 0);
 	} finally {

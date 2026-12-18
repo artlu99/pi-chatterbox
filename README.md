@@ -110,8 +110,8 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   voice reply is a voice bubble on Discord and an MP3 the Apron client plays.
   On Apron a reply quotes the message it answers, and one redelivered after
   a crash never appears twice. A reaction you put on **its** message — a
-  thumbs-up, say — reaches the agent too, as a short note of who reacted, with
-  what, and to which of its messages; it answers as it would a brief message.
+  thumbs-up, say — is noticed without being answered: the agent is told at
+  your next message in that room, so it knows, and nothing is posted.
   Reactions on anyone else's message are not for it.
 - The user allowlist is not a courtesy. The agent can run shell commands on the
   machine it lives on; whoever can message it can use the machine. Keep the
@@ -142,6 +142,8 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   a restart the bot answers what was sent while it was down — but only the
   last quarter-hour, at most the ten most recent messages, five to a turn —
   so coming back costs it a turn or two and never a flood of stale answers.
+  Reactions are never replayed at all: one given while it is down, or still
+  waiting when it restarts, is never told.
 - **One memory shared by every chat.** Your DM and your channel are the same
   ongoing relationship, by design. Truly separate memories mean separate
   profiles (and processes).
