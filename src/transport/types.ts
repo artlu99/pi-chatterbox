@@ -28,7 +28,7 @@
  * notices a reaction     as a note,     as a note,       —
  *   on the agent's own   told at the    told at the
  *   message              next turn      next turn
- * holds a live,          —              — (liveReply is declared, nobody implements it yet)
+ * holds a live,          —              liveReply(),     —
  *   replaceable message
  *
  * What the core owes a channel: every reply carries a `key` that stays the same
@@ -46,6 +46,10 @@
  * (src/notes.ts) writes its line, the same on every channel. The model is never
  * told which channel a message came from (owner decision, 2026-12-17): it holds
  * one conversation, wherever it is held.
+ *
+ * A live message (`LiveReply`) is a reply shown while it is made: best-effort
+ * in everything. Nothing it does may cost the reply, which `deliver` and `send`
+ * settle in the ordinary way whenever the live message is not there to take it.
  */
 
 /** A message on its way in. */
@@ -94,18 +98,19 @@ export interface OutboundReply {
 }
 
 /**
- * A message that is shown while it is still being written, and settles into the reply — a thinking
- * trace that the finished voice message replaces. Declared so the core can be written against it;
- * no transport implements it yet (the thinking-trace work on Apron is its first user), so its shape
- * is provisional until that has been tried against a server.
+ * A message that shows a run while it is made and becomes its reply (src/trace.ts writes what it
+ * shows). Apron holds it as live text; Discord has nothing of the kind, so it has none.
  */
 export interface LiveReply {
-	/** Show more text at the end of what is already shown. */
-	write(text: string): Promise<void>;
-	/** Settle it: from here on the message is the reply, in whatever shape the channel gives it. */
-	finish(reply: OutboundReply): Promise<void>;
-	/** The turn ended some other way (it failed, its answer went elsewhere): leave nothing behind. */
-	abandon(): Promise<void>;
+	/** Show `text` in place of whatever the message shows. The channel paces its writes; never throws. */
+	show(text: string): void;
+	/**
+	 * The run ended, and the reply delivered under `key` (`OutboundReply.key`) settles this message
+	 * instead of being posted. Any other reply posted into the chat leaves it alone.
+	 */
+	settled(key: string): void;
+	/** The turn failed, and nothing will settle this message: leave nothing behind. */
+	drop(): void;
 }
 
 export interface Transport {
@@ -155,10 +160,11 @@ export interface Transport {
 	 */
 	endTyping?(chatId: string): void;
 	/**
-	 * A message that is shown now and settles into the reply later: for a channel that can hold a
-	 * live, replaceable message. Declared in the contract; no transport implements it yet.
+	 * A message shown now in `chatId`, quoting `replyTo` when the channel can, that becomes the
+	 * reply once the run settles (`LiveReply.settled`). Null when the channel cannot hold one now.
+	 * One per chat while a run is on: asked again there, the same one comes back.
 	 */
-	liveReply?(chatId: string, reply: Pick<OutboundReply, "key" | "replyTo">): Promise<LiveReply>;
+	liveReply?(chatId: string, replyTo?: string): Promise<LiveReply | null>;
 }
 
 /** An audio attachment for a voice reply. */

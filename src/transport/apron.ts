@@ -3,14 +3,19 @@ import { readFileSync } from "node:fs";
 import { wavToMp3 } from "../audio.js";
 import { OWN_MESSAGES_KEPT, reactionNote } from "../notes.js";
 import { planReplay, REPLAY_WINDOW_MS } from "../replay.js";
-import type { InboundMessage, OutboundReply, Transport } from "./types.js";
+import type { InboundMessage, LiveReply, OutboundReply, Transport } from "./types.js";
 
 /** The protocol's error codes the transport acts on (PROTOCOL.md §1.1). */
 const DENIED = -32001;
 const RETRY_AFTER = -32002;
 /** How long the server shows the agent typing after one `activity` frame; refreshed while a turn runs. */
 const TYPING_SECONDS = 8;
+/** How often a live message replaces what it shows: each write is the whole text, after a form feed (PROTOCOL.md §4.8.5). */
+const TRACE_INTERVAL_MS = 1_500;
+/** What a live message says until the run's first thinking arrives. */
+const TRACE_OPENING = "Thinking…\n\n";
 const AGENT = "pi-chatterbox";
+const utf8 = new TextEncoder();
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);
 /** What a named request is for: twelve characters of SHA-256 over its method, its params, and anything else that makes it this operation. */
@@ -168,6 +173,15 @@ interface PostResult {
 	message_id: string;
 	embeds?: Array<{ kind: string; write_url?: string }>;
 }
+/** A room's live message: the writer of its live text and, once its run ended, the key of the reply that settles it. */
+interface LiveMessage {
+	messageId: string;
+	reply: LiveReply;
+	key?: string;
+	abort: AbortController;
+	/** Ends the writer's side for good: no write is scheduled or made after this. */
+	halt(): void;
+}
 interface HistoryResult {
 	messages?: ApronMessage[];
 	last_log_id?: string;
@@ -233,6 +247,12 @@ export class ApronTransport implements Transport {
 	private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Per room: how many turns are in flight and the timer that keeps the typing indicator on. */
 	private readonly typing = new Map<string, { waiting: number; timer: ReturnType<typeof setInterval> }>();
+	/** Each room's live message — the run's trace, which its reply settles. At most one per room: runs are sequential. */
+	private readonly live = new Map<string, LiveMessage>();
+	/** Whether this server takes live text (`embed:append`, and `edit` to end it with a save): a run can then be shown while it is made. */
+	private liveText = true;
+	/** Live messages to remove whose removal had no connection to go out on: sent at the next sign-in. */
+	private readonly undropped = new Map<string, LiveMessage>();
 
 	constructor(options: ApronOptions) {
 		this.url = options.url?.trim() ?? "";
@@ -304,7 +324,139 @@ export class ApronTransport implements Transport {
 	}
 
 	async send(chatId: string, text: string, reply?: Pick<OutboundReply, "key" | "replyTo">): Promise<void> {
+		const open = this.take(chatId, reply?.key);
+		if (open) {
+			// The room's live message becomes this text: a run that ended without an answer, or the error of a failed turn.
+			await this.keepText(chatId, { ...reply, text }, open.messageId);
+			return;
+		}
 		await this.request("message", { ...this.addressing(chatId, reply), body: { text: this.redact(text), format: "markdown" } }, reply?.key);
+	}
+
+	/**
+	 * A message that shows the run while it is made and becomes its reply (`LiveReply`). One post
+	 * holding live text (§4.8.5), quoting what it answers; when the reply is delivered under the key
+	 * `settled` names, `deliver`/`send` save that message instead of posting — a save may leave live
+	 * text out and add an upload, whose write URL its result carries (checked on apron-go,
+	 * 2026-12-18). The upload is added there, never here: an unused write URL expires in five
+	 * minutes, and a run with tools outlasts that. Nothing here may cost the reply: a live message
+	 * that cannot take it is deleted, and the reply goes out as any other.
+	 *
+	 * shortcut: a process killed mid-turn leaves the trace it was showing as an ordinary message,
+	 * nothing being left to remove it; sweep the room's log at boot if that ever shows.
+	 */
+	async liveReply(chatId: string, replyTo?: string): Promise<LiveReply | null> {
+		if (!this.liveText) return null;
+		const open = this.live.get(chatId);
+		if (open) return open.reply; // a message queued behind a running one shows nothing of its own
+		const posted = await this.request<PostResult>("message", { ...this.addressing(chatId, { replyTo }), body: { text: TRACE_OPENING, format: "plain", embeds: [{ kind: "append" }] } });
+		const writeUrl = posted.embeds?.[0]?.write_url;
+		if (!writeUrl) {
+			console.warn("[apron] the server took the live message but returned no write URL for its text; the run is not shown live");
+			return null;
+		}
+		return this.writeTrace(chatId, posted.message_id, writeUrl).reply;
+	}
+
+	/**
+	 * Open the writer of a live message's text. Each write is a form feed and then the whole text to
+	 * show, which replaces what readers see, so the server keeps only the last of it and every write
+	 * can be redacted whole — the token may be anywhere in a run's thinking.
+	 */
+	private writeTrace(chatId: string, messageId: string, writeUrl: string): LiveMessage {
+		const open: LiveMessage = { messageId, abort: new AbortController(), reply: undefined!, halt: () => {} };
+		let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+		let wanted = "";
+		let last = 0;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let ended = false; // the server ended the text; the message still takes the reply
+		const flush = (): void => {
+			clearTimeout(timer);
+			timer = undefined;
+			last = Date.now();
+			if (ended) return;
+			try {
+				controller!.enqueue(utf8.encode(`\f${this.redact(wanted)}`));
+			} catch {
+				ended = true;
+			}
+		};
+		const body = new ReadableStream<Uint8Array>({
+			start: (stream) => {
+				controller = stream;
+				stream.enqueue(utf8.encode("\n")); // the write starts with the first byte, and the embed gets the url readers follow
+			},
+		});
+		// Node's fetch takes `duplex: "half"` with a streaming body; the installed RequestInit type has no such field.
+		const streaming: RequestInit & { duplex: "half" } = { method: "PUT", headers: { "Content-Type": "text/plain; charset=utf-8" }, body, duplex: "half", signal: open.abort.signal };
+		void this.fetcher(writeUrl, streaming).then(
+			(response) => {
+				ended = true; // the reply's save ended it; anything else is worth a line
+				if (!response.ok) console.warn(`[apron] the run's live text was refused (HTTP ${response.status}); its reply goes out as its own message`);
+			},
+			() => {
+				ended = true;
+			},
+		);
+		open.reply = {
+			show: (text) => {
+				if (ended) return;
+				wanted = text;
+				const since = Date.now() - last;
+				if (since >= TRACE_INTERVAL_MS) flush();
+				else timer ??= setTimeout(flush, TRACE_INTERVAL_MS - since);
+			},
+			settled: (key) => {
+				if (this.live.get(chatId) === open) open.key ??= key;
+				if (timer) flush(); // the last of the trace stays up until the reply replaces it
+			},
+			drop: () => {
+				if (this.live.get(chatId) !== open) return; // settled already, or being settled
+				this.live.delete(chatId);
+				void this.abandon(chatId, open, "its turn failed");
+			},
+		};
+		open.halt = () => {
+			clearTimeout(timer);
+			timer = undefined;
+			ended = true;
+		};
+		this.live.set(chatId, open);
+		return open;
+	}
+
+	/**
+	 * The room's live message, when this outgoing text is what settles it, taken out of the room's
+	 * slot: the reply delivered under the key its run settled with — or, with no key, the error a
+	 * failed turn sends while the slot still waits for one.
+	 */
+	private take(chatId: string, key?: string): LiveMessage | undefined {
+		const open = this.live.get(chatId);
+		if (!open || (key ? open.key !== key : open.key !== undefined)) return undefined;
+		this.live.delete(chatId);
+		open.halt(); // the reply's save ends the text and replaces it: nothing more is written, or waits to be
+		return open;
+	}
+
+	/** A live message that will not take its reply is deleted, so its trace is never left in the room as text. Best-effort: it never throws. */
+	private async abandon(chatId: string, open: LiveMessage, why: string): Promise<void> {
+		open.halt();
+		console.error(`[apron] the live message is removed (${why}); its reply goes out as its own message`);
+		await this.remove(chatId, open);
+	}
+
+	/**
+	 * Delete a live message. Its writer is cut only once the removal is on the wire, or has nowhere
+	 * to go: a writer that disappears makes the server publish what it showed as ordinary text.
+	 * Without a connection the removal waits for the next sign-in, and the writer with it.
+	 */
+	private async remove(chatId: string, open: LiveMessage): Promise<void> {
+		if (!this.socket) {
+			this.undropped.set(chatId, open);
+			return;
+		}
+		await this.request("message", { message_id: open.messageId, room_id: chatId, deleted: true }).catch(() => {});
+		open.abort.abort();
 	}
 
 	/**
@@ -325,23 +477,49 @@ export class ApronTransport implements Transport {
 	 * crash posts once. A repeat is the same request to the byte, so it carries the same id (`request`).
 	 */
 	async deliver(chatId: string, reply: OutboundReply): Promise<void> {
-		const { text, audio, key } = reply;
+		const { text, audio } = reply;
+		const open = this.take(chatId, reply.key);
+		if (open) {
+			// The room's live message becomes the reply: a save that leaves its trace out and carries the voice instead.
+			try {
+				if (audio && this.uploads) return await this.voiceReply(chatId, reply, open.messageId);
+				await this.keepText(chatId, reply, open.messageId);
+				return;
+			} catch (error) {
+				await this.abandon(chatId, open, `it could not take its reply: ${error instanceof Error ? error.message : error}`);
+			}
+		}
 		if (!audio) return this.send(chatId, text, reply);
 		if (!this.uploads) {
 			console.warn("[apron] this server takes no uploads; the reply goes out as text");
 			return this.send(chatId, text, reply);
 		}
-		let bytes = audio.data;
-		let type = audio.mimeType;
-		let name = audio.name;
+		await this.voiceReply(chatId, reply);
+	}
+
+	/**
+	 * The voice reply: one message carrying only an upload embed — posted here, or already in the
+	 * room as `messageId`, the live one, which a save turns into it — then the audio by PUT. A write
+	 * the server refuses keeps the text on that message (`keepText`).
+	 */
+	private async voiceReply(chatId: string, reply: OutboundReply, messageId?: string): Promise<void> {
+		const { text, audio, key } = reply;
+		let bytes = audio!.data;
+		let type = audio!.mimeType;
+		let name = audio!.name;
 		try {
-			bytes = await wavToMp3(audio.data);
+			bytes = await wavToMp3(audio!.data);
 			type = "audio/mpeg";
 			name = "reply.mp3";
 		} catch (error) {
 			console.error("[apron] MP3 encoding failed, uploading the WAV as it is:", error instanceof Error ? error.message : error);
 		}
-		const posted = await this.request<PostResult>("message", { ...this.addressing(chatId, reply), body: { embeds: [{ kind: "upload", title: name }] } }, key && `audio-${key}`, text);
+		const posted = await this.request<PostResult>(
+			"message",
+			{ ...(messageId ? { message_id: messageId } : {}), ...this.addressing(chatId, reply), body: { embeds: [{ kind: "upload", title: name }] } },
+			key && `audio-${key}`,
+			text,
+		);
 		this.own(posted.message_id, text); // the room never sees this text, so no echo of the post can tell what was said
 		const writeUrl = posted.embeds?.[0]?.write_url;
 		if (!writeUrl) {
@@ -447,6 +625,9 @@ export class ApronTransport implements Transport {
 		this.stopped = true;
 		clearTimeout(this.reconnectTimer);
 		clearInterval(this.pingTimer);
+		// A live message still open has no reply coming in this process: removed now, while the socket is up, so its trace is not left as text.
+		await Promise.all([...this.live].map(([chatId, open]) => this.abandon(chatId, open, "its run was unfinished at stop")));
+		for (const open of this.undropped.values()) open.abort.abort(); // nothing can remove them now; their text ends with this process
 		for (const chatId of [...this.typing.keys()]) this.endTyping(chatId); // one last "typing: 0" while the socket is open
 		this.ready?.reject(new Error("Apron transport stopped"));
 		this.ready = null;
@@ -508,6 +689,10 @@ export class ApronTransport implements Transport {
 			this.uploads = false;
 			console.warn('apron: this server does not advertise "embed:upload": it takes no audio, so voice replies go out as text here');
 		}
+		if (this.liveText && !(server.capabilities?.includes("embed:append") && server.capabilities?.includes("edit"))) {
+			this.liveText = false;
+			console.warn('apron: this server does not advertise "embed:append" with "edit": a run is not shown live here');
+		}
 		if (server.ping) {
 			this.pingTimer = setInterval(() => this.notify("ping"), server.ping * 1000);
 			this.pingTimer.unref();
@@ -525,6 +710,11 @@ export class ApronTransport implements Transport {
 			this.attempts = 0;
 			console.log(`apron: signed in as ${result.you?.name || this.me} (${this.me})${server.title ? ` on "${server.title}"` : ""}${reconnecting ? " — reconnected" : ""}`);
 			await this.joinRooms();
+			for (const [chatId, waiting] of this.undropped) {
+				// A removal that had no connection when it was due.
+				this.undropped.delete(chatId);
+				await this.remove(chatId, waiting);
+			}
 			this.everConnected = true;
 			this.ready?.resolve();
 			this.ready = null;

@@ -13,6 +13,7 @@ import { optchat, SqliteStore, type Read } from "pi-optchat/durable";
 import { waitForMemory } from "./readiness.js";
 import type { DeliveryInput } from "./forward.js";
 import { createSummarizer } from "./summarize.js";
+import type { RunLive, RunView } from "./trace.js";
 import { Persona, type PersonaLayer } from "./persona.js";
 import { privateMode, resolveCompactorSpec, resolveModelSpec } from "./model.js";
 import { createAppModels } from "./providers.js";
@@ -347,16 +348,35 @@ export class Agent {
 	 * running twice. A message that arrives mid-run queues behind the current one.
 	 * `admitted` runs once the input is in the journal — the point after which durable
 	 * state elsewhere may move past it, such as a replay cursor (src/replay.ts).
+	 *
+	 * `view`, if given, is told what the run shows while it is on — the conversation's live
+	 * document, `pi.live`, at each change (src/trace.ts) — and, when the run settles, the key its
+	 * reply is delivered under, the same one the sweep gives it (src/forward.ts). The watch sees
+	 * whichever run is on: one conversation, runs one at a time, so a message queued behind a
+	 * running one is shown from that run until its own begins.
 	 */
-	async ask(text: string, requestId: string, admitted?: () => void | Promise<void>): Promise<string> {
+	async ask(text: string, requestId: string, admitted?: () => void | Promise<void>, view?: RunView): Promise<string> {
 		const submission = await this.root.submit({ type: "input", content: text, requestId }, ctx);
 		await admitted?.();
-		const settled = await submission.wait(ctx);
-		if (settled.status === "done" && settled.answer != null) {
-			const answer = await this.root.commit((tx) => tx.entry(AssistantEntry, settled.answer!), ctx);
-			return answerText(answer as { model?: unknown[] } | undefined);
+		const watch = view && (await this.root.watch(ctx));
+		const show = (docs: Readonly<Record<string, unknown>>): void => view?.live(docs["pi.live"] as RunLive | undefined);
+		if (watch) {
+			show(watch.value.docs);
+			watch.start(async (call) => {
+				if (call.kind === "value") show(call.value.docs);
+			});
 		}
-		return `run ended without an answer: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`;
+		try {
+			const settled = await submission.wait(ctx);
+			view?.settled(settled.status === "done" ? `a${settled.answer ?? submission.id}` : `u${submission.id}`);
+			if (settled.status === "done" && settled.answer != null) {
+				const answer = await this.root.commit((tx) => tx.entry(AssistantEntry, settled.answer!), ctx);
+				return answerText(answer as { model?: unknown[] } | undefined);
+			}
+			return `run ended without an answer: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`;
+		} finally {
+			await watch?.stop();
+		}
 	}
 
 	/**

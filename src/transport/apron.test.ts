@@ -115,6 +115,8 @@ interface FakePost {
 	/** The write landed: the embed is part of the message for good. */
 	written?: boolean;
 	deleted?: boolean;
+	/** Live text waiting for its writer, which streams until a save removes the embed (§4.8.5). */
+	live?: { writeUrl: string; end?: () => void };
 }
 
 /**
@@ -125,10 +127,12 @@ interface FakePost {
  * with other params is refused.
  */
 function fakeApron(
-	options: { denied?: boolean; history?: ApronMessage[]; latestLogId?: number; historyLogId?: number; refuseUpload?: boolean; noEdit?: boolean; noUploads?: boolean; expireUpload?: boolean; ping?: number } = {},
+	options: { denied?: boolean; history?: ApronMessage[]; latestLogId?: number; historyLogId?: number; refuseUpload?: boolean; noEdit?: boolean; noUploads?: boolean; expireUpload?: boolean; noLiveText?: boolean; refuseSave?: boolean; ping?: number } = {},
 ) {
 	const sockets: FakeSocket[] = [];
 	const uploads: Array<{ url: string; contentType: string | undefined; bytes: string }> = [];
+	/** What each live text's writer sent, by write URL: one entry per write (§4.8.5). */
+	const trace = new Map<string, string[]>();
 	const made = new Map<string, FakePost>(); // by message id
 	const handled = new Map<string, { fingerprint: string; messageId: string }>(); // by request id
 	let ids = 0;
@@ -144,7 +148,7 @@ function fakeApron(
 	const socket = (): FakeSocket => {
 		const s = new FakeSocket();
 		sockets.push(s);
-		const capabilities = ["activity", "history", "rooms", ...(options.noUploads ? [] : ["embed:upload"])];
+		const capabilities = [...(options.noLiveText ? [] : ["edit", "embed:append"]), "activity", "history", "rooms", ...(options.noUploads ? [] : ["embed:upload"])];
 		setTimeout(() => s.receive({ method: "server", params: { apron: 11, auth: ["token"], capabilities, title: "Fake", ping: options.ping } }), 0); // the greeting arrives after the transport listens
 		s.outgoing = (data) => {
 			const frame = JSON.parse(data) as { id: string; method: string; params?: Record<string, unknown> };
@@ -169,8 +173,20 @@ function fakeApron(
 					// A save or a delete of a message the transport already made.
 					const post = made.get(String(params.message_id))!;
 					if (!params.deleted && options.noEdit) return s.receive({ id: frame.id, error: { code: -32601, message: "Unsupported method" } });
+					if (!params.deleted && options.refuseSave) return s.receive({ id: frame.id, error: { code: -32602, message: "This message can no longer be saved" } });
+					// Either ends the message's live text, as the real server does: its writer is answered then.
+					post.live?.end?.();
+					post.live = undefined;
 					if (params.deleted) post.deleted = true;
-					else Object.assign(post, { text: (params.body as { text?: string } | undefined)?.text, writeUrl: undefined, written: false });
+					else {
+						const saved = params.body as { text?: string; embeds?: Array<{ kind: string }> } | undefined;
+						// A save replaces the whole body (§4.4): an upload embed without an id is new, and gets a write URL (§4.8.2).
+						Object.assign(post, { text: saved?.text, writeUrl: undefined, written: false });
+						if (saved?.embeds?.[0]?.kind === "upload") {
+							post.writeUrl = `http://apron.fake/write/${post.messageId}-${++ids}`;
+							return reply({ message_id: post.messageId, embeds: [{ embed_id: `embed_${ids}`, kind: "upload", write_url: post.writeUrl }] });
+						}
+					}
 					return reply({ message_id: params.message_id });
 				}
 				const fingerprint = JSON.stringify(params);
@@ -186,14 +202,38 @@ function fakeApron(
 				const body = params.body as { text?: string; embeds?: Array<{ kind: string }> } | undefined;
 				const post: FakePost = { messageId: String(500 + ++ids), room_id: String(params.room_id), text: body?.text };
 				if (body?.embeds?.[0]?.kind === "upload") post.writeUrl = `http://apron.fake/write/${ids}`;
+				else if (body?.embeds?.[0]?.kind === "append") post.live = { writeUrl: `http://apron.fake/live/${ids}` };
 				made.set(post.messageId, post);
 				handled.set(frame.id, { fingerprint, messageId: post.messageId });
-				reply({ message_id: post.messageId, ...(post.writeUrl ? { embeds: [{ embed_id: `embed_${ids}`, kind: "upload", write_url: post.writeUrl }] } : {}) });
+				const write = post.writeUrl ? { kind: "upload", write_url: post.writeUrl } : post.live ? { kind: "append", write_url: post.live.writeUrl } : undefined;
+				reply({ message_id: post.messageId, ...(write ? { embeds: [{ embed_id: `embed_${ids}`, ...write }] } : {}) });
 			}
 		};
 		return s;
 	};
 	const fetcher: typeof fetch = async (input, init) => {
+		const live = [...made.values()].find((post) => post.live?.writeUrl === String(input))?.live;
+		if (live) {
+			// Live text (§4.8.5): the body streams until it ends, or until a save removes the embed — then, too, the writer is answered.
+			const chunks: string[] = [];
+			trace.set(String(input), chunks);
+			const reader = (init!.body as ReadableStream<Uint8Array>).getReader();
+			const done = Promise.withResolvers<void>();
+			live.end = done.resolve;
+			void (async () => {
+				try {
+					for (;;) {
+						const { value, done: ended } = await reader.read();
+						if (ended) return;
+						chunks.push(new TextDecoder().decode(value));
+					}
+				} finally {
+					done.resolve();
+				}
+			})();
+			await done.promise;
+			return new Response(null, { status: 204 });
+		}
 		const post = [...made.values()].find((p) => p.writeUrl === String(input))!;
 		uploads.push({ url: String(input), contentType: new Headers(init?.headers).get("content-type") ?? undefined, bytes: new TextDecoder().decode(init?.body as Uint8Array) });
 		if (options.refuseUpload) return new Response("past its limit", { status: 413 });
@@ -204,7 +244,7 @@ function fakeApron(
 		post.written = true;
 		return new Response(JSON.stringify({ url: `http://apron.fake/files/${post.messageId}` }), { status: 201 });
 	};
-	return { sockets, uploads, made, socket, fetcher };
+	return { sockets, uploads, made, trace, socket, fetcher };
 }
 
 /** A fake ffmpeg on the PATH for one test: `script` is its body. Returns what removes it. */
@@ -680,3 +720,190 @@ test("fromEnv: the token is APRON_TOKEN, or the one line of the file APRON_TOKEN
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// ───────── a run shown live, and the message that becomes its reply ─────────
+
+/** Open a live message as the handler does, and let its writer's request reach the fake server. */
+async function liveIn(h: ReturnType<typeof harness>, replyTo?: string) {
+	const live = await h.transport.liveReply("general", replyTo);
+	assert.ok(live, "the server takes live text");
+	await sleep(20);
+	return live;
+}
+/** Everything the live texts' writers sent, in order. */
+const writes = (server: ReturnType<typeof fakeApron>): string[] => [...server.trace.values()].flat();
+
+test("liveReply: a server with live text holds the run in one message — shown by whole replacements, with the agent's token never among them", async () => {
+	const h = harness();
+	await h.start();
+	const live = await liveIn(h, "1797550178580");
+	const [post] = h.server.sockets[0]!.requests("message");
+	assert.match(post!.id ?? "", /^[0-9a-f-]{36}$/, "a live message is never redelivered, so its id is a random one");
+	assert.deepEqual(post!.params, { room_id: "general", reply_to: { message_id: "1797550178580" }, body: { text: "Thinking…\n\n", format: "plain", embeds: [{ kind: "append" }] } });
+	live.show("First thought.");
+	live.show("Second thought, and the token is secret-token.");
+	await sleep(20);
+	assert.deepEqual(writes(h.server), ["\n", "\fFirst thought."], "the first text goes at once; the next waits its turn");
+	live.settled("a487");
+	await sleep(20);
+	assert.deepEqual(writes(h.server), ["\n", "\fFirst thought.", "\fSecond thought, and the token is [redacted]."], "what was pending is written before the reply replaces it: whole, and redacted");
+	assert.equal(await h.transport.liveReply("general", "another message"), live, "asked again in the room while the run is on: the same message, never a second");
+	assert.equal(h.server.made.size, 1);
+	await h.transport.stop();
+});
+
+test("liveReply: the voice reply settles the live message — one save drops the trace and carries the audio, and nothing else is posted", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const h = harness();
+		await h.start();
+		const live = await liveIn(h);
+		live.show("Thinking it over.");
+		live.settled("a487");
+		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487", replyTo: "1797550178580" });
+		const [, save] = h.server.sockets[0]!.requests("message");
+		assert.equal(save!.id?.split(".")[0], "audio-a487", "the reply's audio operation under its key");
+		assert.deepEqual(
+			save!.params,
+			{ message_id: "501", room_id: "general", reply_to: { message_id: "1797550178580" }, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } },
+			"a save re-sends what it keeps — the quote — and leaves the trace out (§4.4)",
+		);
+		assert.deepEqual(h.server.uploads, [{ url: "http://apron.fake/write/501-2", contentType: "audio/mpeg", bytes: "MP3DATA" }], "the audio went to the upload the save added");
+		assert.equal(h.server.made.size, 1, "the message that showed the run is the reply: no second post");
+		assert.equal(h.server.made.get("501")!.live, undefined, "its live text ended with the save");
+		live.show("Too late.");
+		await sleep(30);
+		assert.equal(writes(h.server).at(-1), "\fThinking it over.", "the writer was answered by the save: nothing more is written, or waits to be");
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("liveReply: a text reply, a run that ended without an answer, and a failed turn's error each settle the live message as text", async () => {
+	const h = harness();
+	await h.start();
+	// A reply without audio (voice off, or gated away): the save carries the text.
+	const answered = await liveIn(h, "1797550178580");
+	answered.settled("a487");
+	await h.transport.deliver("general", { text: "the answer", key: "a487", replyTo: "1797550178580" });
+	const [, save] = h.server.sockets[0]!.requests("message");
+	assert.equal(save!.id?.split(".")[0], "text-a487");
+	assert.deepEqual(save!.params, { message_id: "501", room_id: "general", reply_to: { message_id: "1797550178580" }, body: { text: "the answer", format: "markdown" } });
+	// A run that ended without an answer: the sweep's notice, sent under `u<submission>`.
+	const unanswered = await liveIn(h, "1797550178581");
+	unanswered.settled("u9");
+	await h.transport.send("general", "run ended without an answer: aborted", { key: "u9", replyTo: "1797550178581" });
+	const notice = h.server.sockets[0]!.requests("message")[3]!;
+	assert.deepEqual(notice.params, { message_id: "502", room_id: "general", reply_to: { message_id: "1797550178581" }, body: { text: "run ended without an answer: aborted", format: "markdown" } });
+	// A turn that failed before it settled: its error text, sent with no key, lands on the message still waiting for one — and a mirror's message carries no quote.
+	await liveIn(h);
+	await h.transport.send("general", "error: no model");
+	assert.deepEqual(
+		h.server.sockets[0]!.requests("message").slice(4).map((r) => r.params),
+		[
+			{ room_id: "general", body: { text: "Thinking…\n\n", format: "plain", embeds: [{ kind: "append" }] } }, // posted without a quote
+			{ message_id: "503", room_id: "general", body: { text: "error: no model", format: "markdown" } },
+		],
+	);
+	assert.equal(h.server.made.size, 3, "each run: one message");
+	assert.equal(h.server.trace.size, 3);
+	await h.transport.stop();
+});
+
+test("liveReply: a reply delivered under another key is posted as any other, and the live message stays for its own", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const h = harness();
+		await h.start();
+		const live = await liveIn(h);
+		live.settled("a1");
+		await h.transport.deliver("general", { text: "an earlier reply, redelivered", audio: wav(), key: "a0" });
+		assert.equal(h.server.made.size, 2, "posted anew: the live message belongs to another reply");
+		assert.equal(h.server.made.get("501")!.live?.writeUrl, "http://apron.fake/live/1", "and keeps waiting, trace and all");
+		await h.transport.deliver("general", { text: "its own reply", audio: wav(), key: "a1", replyTo: "1797550178580" });
+		assert.equal(h.server.made.size, 2);
+		assert.deepEqual(h.server.uploads.map((upload) => upload.url), ["http://apron.fake/write/2", "http://apron.fake/write/501-3"], "the voice landed on the live message, and nowhere else");
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("liveReply: a live message whose save the server refuses is removed, and the reply is posted as any other", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const server = fakeApron({ refuseSave: true });
+		const h = harness({ server });
+		await h.start();
+		const live = await liveIn(h);
+		live.settled("a487");
+		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487", replyTo: "1797550178580" });
+		assert.deepEqual(
+			server.sockets[0]!.requests("message").map((r) => [r.params?.message_id, r.params?.deleted, r.id?.includes(".") ? r.id.split(".")[0] : "(random id)"]),
+			[
+				[undefined, undefined, "(random id)"], // the live post
+				["501", undefined, "audio-a487"], // the save, refused
+				["501", true, "(random id)"], // its removal
+				[undefined, undefined, "audio-a487"], // the reply's own post
+			],
+		);
+		assert.equal(server.made.get("501")!.deleted, true, "so its trace is never left in the room as text");
+		assert.equal(server.uploads.length, 1, "the voice went out once, on the new message");
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("liveReply: a live message still open when the transport stops is removed, not left as text", async () => {
+	const h = harness();
+	await h.start();
+	await liveIn(h);
+	await h.transport.stop();
+	assert.equal(h.server.made.get("501")!.deleted, true);
+	assert.equal(h.server.made.get("501")!.live, undefined, "its writer was answered");
+});
+
+test("liveReply: a server without `embed:append` and `edit` is offered none, and replies go out exactly as before", async () => {
+	const h = harness({ server: fakeApron({ noLiveText: true }) });
+	await h.start();
+	assert.equal(await h.transport.liveReply("general", "1797550178580"), null);
+	await h.transport.deliver("general", { text: "the answer", key: "a487" });
+	assert.equal(h.server.made.size, 1);
+	assert.equal(h.server.trace.size, 0);
+	await h.transport.stop();
+});
+
+test("liveReply: a failed turn leaves nothing behind — its channel's live message takes the error, a mirror's is dropped", async () => {
+	const h = harness();
+	await h.start();
+	const own = await liveIn(h);
+	const mirror = (await h.transport.liveReply("mirror"))!; // where another channel's reply is mirrored
+	await sleep(20);
+	await h.transport.send("general", "error: no model"); // as the handler does for a turn that failed
+	own.drop();
+	mirror.drop();
+	assert.equal(h.server.made.get("501")!.text, "error: no model", "the origin's live message was settled by the error text");
+	assert.equal(h.server.made.get("501")!.deleted, undefined, "so dropping it afterwards changes nothing");
+	assert.equal(h.server.made.get("502")!.deleted, true, "the mirror's is removed: no reply was ever going to settle it");
+	assert.equal(h.server.made.get("502")!.live, undefined, "and its writer was answered");
+	await h.transport.stop();
+});
+
+test("liveReply: a removal with no connection to go out on waits for the next sign-in, and its writer with it", async () => {
+	const h = harness();
+	await h.start();
+	const live = await liveIn(h);
+	// The connection drops, and the reply cannot settle the message before it is back.
+	h.server.sockets[0]!.close();
+	live.settled("a487");
+	await assert.rejects(h.transport.deliver("general", { text: "the answer", key: "a487" }), /not connected/);
+	assert.equal(h.server.made.get("501")!.deleted, undefined, "nothing could be sent yet");
+	assert.ok(h.server.made.get("501")!.live, "and its writer was not cut: the server would publish what it showed as text");
+	for (let i = 0; i < 100 && h.server.made.get("501")!.deleted !== true; i++) await sleep(20);
+	assert.equal(h.server.made.get("501")!.deleted, true, "removed at the reconnect");
+	assert.equal(h.server.made.get("501")!.live, undefined, "and its writer was answered by the removal");
+	await h.transport.stop();
+});
+

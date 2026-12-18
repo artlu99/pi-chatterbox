@@ -98,6 +98,8 @@ export class FakeModelServer {
 	readonly summaryRequests: Array<Record<string, unknown>> = [];
 	/** The reply text for a chat turn; defaults to echoing the last user message. */
 	chatReply: (body: Record<string, unknown>) => string = (body) => `ack: ${lastUserText(body)}`;
+	/** Pause between the events of a chat reply, so that a run is on while its reply streams; 0 sends it in one burst. */
+	chatPaceMs = 0;
 	/** The reply for a summarizer request (cut to 512 bytes by asLine in production). */
 	summaryReply = "MEM-LINE user exchange noted";
 
@@ -124,7 +126,16 @@ export class FakeModelServer {
 		(summarizer ? this.summaryRequests : this.chatRequests).push(body as Record<string, unknown>);
 		const text = summarizer ? this.summaryReply : this.chatReply(body as Record<string, unknown>);
 		res.writeHead(200, { "content-type": "text/event-stream" });
-		res.end(this.sse(text));
+		if (summarizer || this.chatPaceMs <= 0) return void res.end(this.sse(text));
+		// Paced, so that the run is on while it streams and its thinking is committed as it arrives.
+		const events = this.sse(text).split("\n\n").filter(Boolean);
+		const next = (): void => {
+			const event = events.shift();
+			if (event === undefined) return void res.end();
+			res.write(`${event}\n\n`);
+			setTimeout(next, this.chatPaceMs);
+		};
+		next();
 	}
 
 	private sse(text: string): string {
@@ -351,7 +362,9 @@ export const APRON_ROOM = "general";
 /**
  * Fake Apron, bare essentials of protocol v11 on one port: the WebSocket at `/ws` (greeting, token
  * sign-in, room_join, an empty history page, message posts) and the one-time write URL that a post
- * with an `upload` embed returns. Records what the bot sends.
+ * with an `upload` embed returns. Records what the bot sends. With `liveText` it also takes live
+ * text (§4.8.5): a post with an `append` embed gets a streaming write URL, which a save of that
+ * message ends, and a save may add an `upload` (§4.8.2), as the real server does.
  */
 export class FakeApron {
 	readonly server: Server;
@@ -362,26 +375,34 @@ export class FakeApron {
 	readonly uploads: Array<{ contentType: string; bytes: Buffer }> = [];
 	/** Every `typing` value the bot sent, in order. */
 	readonly typing: number[] = [];
+	/** Saves and deletes the bot made of its own messages, in order: `message` requests that name one. */
+	readonly saves: Array<{ requestId?: string; messageId: string; deleted?: boolean; body?: { text?: string; embeds?: Array<{ kind: string; title?: string }> } }> = [];
+	/** What each live text's writer sent, in order: its write URL, then one entry per write. */
+	readonly trace: Array<{ url: string; writes: string[] }> = [];
 	signIns = 0;
 	/** The room's log, for `history`: what "arrived" before the bot connected. */
 	history: Array<{ message_id: string; log_id: string; room_id: string; from: { user_id: string; name?: string }; body: { text?: string } }> = [];
 	/** The log's newest position, as `latest_log_id` reports it. */
 	latestLogId = Date.now();
+	private readonly liveText: boolean;
+	/** Each live text's open writer, by message id: a save or a delete of that message answers it. */
+	private readonly liveWriters = new Map<string, () => void>();
 	private readonly wss = new WebSocketServer({ noServer: true });
 	private socket: WebSocket | null = null;
 	private counter = 1_000;
 
-	constructor() {
+	constructor(options: { liveText?: boolean } = {}) {
+		this.liveText = options.liveText ?? false;
 		this.server = createServer((req, res) => void this.handle(req, res));
 		this.server.on("upgrade", (req, socket, head) => this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req)));
 		this.wss.on("connection", (ws) => {
 			this.socket = ws;
-			ws.send(JSON.stringify({ method: "server", params: { apron: 11, auth: ["token"], capabilities: ["embed:upload", "activity", "history", "rooms"], ping: 30 } }));
+			ws.send(JSON.stringify({ method: "server", params: { apron: 11, auth: ["token"], capabilities: [...(this.liveText ? ["edit", "embed:append"] : []), "embed:upload", "activity", "history", "rooms"], ping: 30 } }));
 			ws.on("message", (data) => {
 				const frame = JSON.parse(String(data)) as {
 					id?: string;
 					method?: string;
-					params?: { room_id?: string; after?: string; message_id?: string; reply_to?: { message_id: string }; body?: { text?: string; embeds?: Array<{ kind: string }> }; typing?: number };
+					params?: { room_id?: string; after?: string; message_id?: string; deleted?: boolean; reply_to?: { message_id: string }; body?: { text?: string; embeds?: Array<{ kind: string }> }; typing?: number };
 				};
 				const reply = (result: unknown) => ws.send(JSON.stringify({ id: frame.id, result }));
 				if (frame.method === "auth") {
@@ -396,13 +417,26 @@ export class FakeApron {
 				}
 				else if (frame.method === "activity") this.typing.push(frame.params!.typing!);
 				else if (frame.method === "message") {
-					const { room_id: roomId, body = {}, message_id: saved, reply_to: quoted } = frame.params ?? {};
-					if (saved !== undefined) return reply({ message_id: saved }); // a save or a delete of a message the bot already made
+					const { room_id: roomId, body = {}, message_id: saved, reply_to: quoted, deleted } = frame.params ?? {};
+					if (saved !== undefined) {
+						// A save or a delete of a message the bot already made: it ends that message's live text, and an upload embed is new, with a write URL of its own.
+						this.saves.push({ requestId: frame.id, messageId: saved, ...(deleted ? { deleted: true } : { body }) });
+						this.liveWriters.get(saved)?.();
+						this.liveWriters.delete(saved);
+						if (this.liveText && (body.embeds ?? []).some((embed) => embed.kind === "upload")) {
+							const n = this.saves.length;
+							return reply({ message_id: saved, embeds: [{ embed_id: `${saved}-s${n}`, kind: "upload", write_url: `http://127.0.0.1:${this.port}/write/${saved}-s${n}` }] });
+						}
+						return reply({ message_id: saved });
+					}
 					const id = String(++this.counter);
 					this.posts.push({ requestId: frame.id, roomId: roomId ?? APRON_ROOM, replyTo: quoted?.message_id, body });
 				this.messageIds.push(id);
-					const uploads = (body.embeds ?? []).filter((e) => e.kind === "upload");
-					reply({ message_id: id, embeds: uploads.map((e, i) => ({ embed_id: `${id}-${i}`, kind: e.kind, write_url: `http://127.0.0.1:${this.port}/write/${id}-${i}` })) });
+					const embeds = (body.embeds ?? []).flatMap((embed, i) => {
+						if (embed.kind === "append" && this.liveText) return [{ embed_id: `${id}-${i}`, kind: embed.kind, write_url: `http://127.0.0.1:${this.port}/live/${id}` }];
+						return embed.kind === "upload" ? [{ embed_id: `${id}-${i}`, kind: embed.kind, write_url: `http://127.0.0.1:${this.port}/write/${id}-${i}` }] : [];
+					});
+					reply({ message_id: id, embeds });
 				}
 			});
 			ws.on("close", () => {
@@ -440,6 +474,22 @@ export class FakeApron {
 	}
 
 	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		if (req.method === "PUT" && (req.url ?? "").startsWith("/live/")) {
+			// Live text: the body streams until it ends, or until a save or a delete of its message answers the writer (§4.8.5).
+			const id = (req.url ?? "").slice("/live/".length);
+			const record = { url: `http://127.0.0.1:${this.port}/live/${id}`, writes: [] as string[] };
+			this.trace.push(record);
+			await new Promise<void>((resolve) => {
+				this.liveWriters.set(id, resolve);
+				req.on("data", (chunk: Buffer) => record.writes.push(chunk.toString("utf8")));
+				req.on("end", resolve);
+				req.on("close", resolve); // the writer vanished
+			});
+			this.liveWriters.delete(id);
+			res.writeHead(204);
+			res.end();
+			return;
+		}
 		if (req.method === "PUT" && /^\/write\/[\w-]+$/.test(req.url ?? "")) {
 			this.uploads.push({ contentType: String(req.headers["content-type"]), bytes: await readBody(req) });
 			res.writeHead(201, { "content-type": "application/json" });

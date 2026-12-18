@@ -251,6 +251,46 @@ test("e2e: two channels at once — a reply goes to Discord and Apron; a voice r
 	}
 });
 
+test("e2e: a run is shown live on Apron — its thinking streams into one message, which the voice reply then settles", { timeout: 150_000 }, async () => {
+	const profile = "e2e-live-text";
+	rmProfile(profile);
+	const model = new FakeModelServer();
+	model.chatPaceMs = 150; // the run is on while its reply streams, so its thinking is committed as it arrives
+	const apron = new FakeApron({ liveText: true });
+	const tts = new FakeTts();
+	await Promise.all([model.start(), apron.start(), tts.start()]);
+	const bot = spawnBot({ profile, modelPort: model.port, discordPort: 0, apronPort: apron.port, ttsUrl: `http://127.0.0.1:${tts.port}`, extraEnv: { CHANNEL: "apron" } });
+	try {
+		await bot.waitUp();
+		await until(() => apron.signIns >= 1, "the sign-in");
+		const spoken = "The run was shown while it was being made.";
+		model.chatReply = () => spoken;
+		const asked = apron.sendRoomMessage(OWNER_ID, longMessage("Show the run as it thinks"));
+		// While the run is on, the room holds one message of the bot's: the question quoted, its thinking as live text.
+		await until(() => apron.trace.some((text) => text.writes.join("").includes("canned e2e reasoning")), "the thinking in the live text");
+		assert.deepEqual(
+			apron.posts.map((post) => [post.roomId, post.replyTo, post.body.text, post.body.embeds?.[0]?.kind]),
+			[[APRON_ROOM, asked, "Thinking…\n\n", "append"]],
+			"the live message alone, quoting the question",
+		);
+		// The reply settles that message: one save leaves the trace out and adds the audio, and nothing else is posted.
+		await until(() => apron.uploads.length === 1, "the voice reply");
+		assert.equal(apron.posts.length, 1, "no second post: the message that showed the run is the reply");
+		assert.equal(apron.saves.length, 1);
+		assert.equal(apron.saves[0]!.messageId, apron.messageIds[0]);
+		assert.deepEqual(apron.saves[0]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }] });
+		assert.match(apron.saves[0]!.requestId ?? "", /^audio-a\d+\.[\w-]{12}$/, "named by the reply's key, as a post of it would be");
+		assert.equal(apron.uploads[0]!.contentType, "audio/mpeg");
+		assert.deepEqual(tts.spoken, [spoken], "synthesized once");
+		const code = await bot.stop();
+		assert.equal(code, 0);
+	} finally {
+		await bot.stop().catch(() => {});
+		await Promise.all([model.close(), apron.close(), tts.close()]);
+		rmProfile(profile);
+	}
+});
+
 test("e2e: what arrived on Apron while the agent was down is answered in one turn on the next boot — and never twice", { timeout: 150_000 }, async () => {
 	const profile = "e2e-replay";
 	rmProfile(profile);

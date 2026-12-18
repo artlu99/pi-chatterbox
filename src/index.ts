@@ -8,7 +8,8 @@ import { Forwarder } from "./forward.js";
 import { ReplayCursor, planReplay } from "./replay.js";
 import { Notes } from "./notes.js";
 import { Persona } from "./persona.js";
-import type { InboundMessage, Transport } from "./transport/types.js";
+import { Trace } from "./trace.js";
+import type { InboundMessage, LiveReply, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
 import { acquireProfileLock } from "./single-writer.js";
 
@@ -152,6 +153,24 @@ async function main(): Promise<void> {
 	// What a channel wants the agent to know without answering — a reaction to its own message — is told
 	// in front of the agent's next turn in that chat, and held only until then (src/notes.ts).
 	const notes = new Notes();
+	// A live message on every channel that can hold one, where this message's reply will land: the
+	// chat it was asked in, and each other channel's mirror. Best-effort — a channel that cannot
+	// show a run now answers null, and a failure to open one never costs the turn (src/trace.ts).
+	const liveReplies = async (origin: Transport, msg: InboundMessage): Promise<LiveReply[]> => {
+		const targets: Array<[Transport, string, string | undefined]> = [[origin, msg.chatId, msg.messageId]];
+		for (const transport of transports) if (transport !== origin && transport.mirrorChatId) targets.push([transport, transport.mirrorChatId, undefined]);
+		const lives = await Promise.all(
+			targets.map(async ([transport, chatId, replyTo]) => {
+				try {
+					return (await transport.liveReply?.(chatId, replyTo)) ?? null;
+				} catch (error) {
+					console.error(`[trace] ${transport.name}: the run will not be shown live here: ${error instanceof Error ? error.message : error}`);
+					return null;
+				}
+			}),
+		);
+		return lives.filter((live): live is LiveReply => live !== null);
+	};
 	const handleMessage = (transport: Transport, msg: InboundMessage, taken?: () => void): Promise<void> => {
 		// Never rejects: a failure to reply is logged, not a fatal unhandled rejection.
 		const done: Promise<void> = handle(transport, msg, taken)
@@ -181,6 +200,7 @@ async function main(): Promise<void> {
 			return;
 		}
 		const started = Date.now();
+		const lives: LiveReply[] = []; // the run's live messages, if a channel can hold one
 		try {
 			// The sentinel is re-checked per turn; a flip drains pending summaries under the old
 			// compactor before swapping, so no pending message is ever built by the other provider.
@@ -189,11 +209,29 @@ async function main(): Promise<void> {
 			// turn is about to be journaled, so a turn that never starts loses no note.
 			const text = notes.into(transport, msg);
 			console.log(`[${transport.name}/${msg.chatId}] ${who}${text}`);
-			await agent.ask(text, requestId, async () => {
-				// The input is in the journal from here, so a channel with a log may move its cursor past it.
-				if (msg.position) await replays.get(transport)?.advance(msg.position);
-				taken?.();
-			});
+			// Where the reply will land, a channel that can hold a live message shows the run while it is made.
+			lives.push(...(await liveReplies(transport, msg)));
+			const trace = new Trace();
+			await agent.ask(
+				text,
+				requestId,
+				async () => {
+					// The input is in the journal from here, so a channel with a log may move its cursor past it.
+					if (msg.position) await replays.get(transport)?.advance(msg.position);
+					taken?.();
+				},
+				lives.length > 0
+					? {
+							live: (state) => {
+								const shown = trace.update(state);
+								if (shown !== undefined) for (const live of lives) live.show(shown);
+							},
+							settled: (key) => {
+								for (const live of lives) live.settled(key);
+							},
+						}
+					: undefined,
+			);
 			transport.endTyping?.(msg.chatId); // the turn is over; voice synthesis and delivery run silent
 			console.log(`[${transport.name}/${msg.chatId}] replied in ${((Date.now() - started) / 1000).toFixed(1)} s`);
 			// The sweep delivers this answer (and anything else the journal owes), voice-first.
@@ -206,6 +244,8 @@ async function main(): Promise<void> {
 			const message = err instanceof Error ? err.message : String(err);
 			const short = message.length > 300 ? `${message.slice(0, 300).trimEnd()} …` : message;
 			await transport.send(msg.chatId, `error: ${short}`);
+			// No reply will settle the run's live messages now: this channel's took the error, a mirror's is dropped.
+			for (const live of lives) live.drop();
 		}
 	}
 
