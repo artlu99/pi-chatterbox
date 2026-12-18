@@ -21,9 +21,9 @@ Checked live on 2026-12-18 (read-only, through the API as the bot): its role on 
 server carries more than this recipe's invite — Create Invite, **Add Reactions**, Stream,
 Connect, Speak, Use Voice Activity, Change Nickname, Use External Emoji, Use External
 Stickers, Use Application Commands, Request to Speak, Create Public Threads, Create Private
-Threads, Send Messages in Threads — none of which pi-chatterbox uses today. Reading reactions
-is a matter of two standard gateway intents, not of a permission. The table above is still
-everything it *needs*.
+Threads, Send Messages in Threads — pi-chatterbox puts no reactions on and uses none of these. It
+*reads* reactions (2026-12-18), which is a matter of two standard gateway intents, not of a
+permission. The table above is still everything it *needs*.
 
 ## 1. Create the application
 

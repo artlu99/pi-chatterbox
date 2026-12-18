@@ -25,9 +25,9 @@
  *   answered                             every reply
  * posts a redelivered    — (cannot)      key on every     —
  *   reply once                           reply
- * notices a reaction     — (the seam     as a note,       —
- *   on the agent's own     is ready)      told at the
- *   message                              next turn
+ * notices a reaction     as a note,     as a note,       —
+ *   on the agent's own   told at the    told at the
+ *   message              next turn      next turn
  * holds a live,          —              — (liveReply is declared, nobody implements it yet)
  *   replaceable message
  *
@@ -66,7 +66,7 @@ export interface InboundMessage {
 	/**
 	 * Not something to answer but something to know: the agent is told `text` at its next turn, in
 	 * front of that turn's message, and nothing else happens — no turn, no reply, no typing, never a
-	 * replay. A channel sets it for a reaction put on a message of the agent's own (Apron today).
+	 * replay. A channel sets it for a reaction put on a message of the agent's own (Apron and Discord).
 	 * `messageId` then names what the note is about, so a later note about the same thing from the
 	 * same user replaces it, and an empty `text` takes it back.
 	 */

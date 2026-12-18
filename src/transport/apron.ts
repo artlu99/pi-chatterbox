@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { wavToMp3 } from "../audio.js";
-import { reactionNote } from "../notes.js";
+import { OWN_MESSAGES_KEPT, reactionNote } from "../notes.js";
 import { planReplay, REPLAY_WINDOW_MS } from "../replay.js";
 import type { InboundMessage, OutboundReply, Transport } from "./types.js";
 
@@ -10,8 +10,6 @@ const DENIED = -32001;
 const RETRY_AFTER = -32002;
 /** How long the server shows the agent typing after one `activity` frame; refreshed while a turn runs. */
 const TYPING_SECONDS = 8;
-/** How many of the agent's own messages are remembered for a reaction on them. */
-const OWN_MESSAGES_KEPT = 500;
 const AGENT = "pi-chatterbox";
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);

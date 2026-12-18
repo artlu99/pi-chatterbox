@@ -112,7 +112,10 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   a crash never appears twice. A reaction you put on **its** message — a
   thumbs-up, say — is noticed without being answered: the agent is told at
   your next message in that room, so it knows, and nothing is posted.
-  Reactions on anyone else's message are not for it.
+  Reactions on anyone else's message are not for it. Discord works the
+  same way, with one limit: Discord only reports reactions on messages
+  the bot still has in memory, so one on a reply from before its last
+  restart is not seen.
 - The user allowlist is not a courtesy. The agent can run shell commands on the
   machine it lives on; whoever can message it can use the machine. Keep the
   list to yourself.
@@ -143,7 +146,8 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   last quarter-hour, at most the ten most recent messages, five to a turn —
   so coming back costs it a turn or two and never a flood of stale answers.
   Reactions are never replayed at all: one given while it is down, or still
-  waiting when it restarts, is never told.
+  waiting when it restarts, is never told — and on Discord one on a reply
+  from before the restart is not even seen.
 - **One memory shared by every chat.** Your DM and your channel are the same
   ongoing relationship, by design. Truly separate memories mean separate
   profiles (and processes).

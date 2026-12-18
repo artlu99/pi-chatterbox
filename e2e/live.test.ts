@@ -376,6 +376,67 @@ test("e2e: a thumbs-up on the agent's own voice reply on Apron is registered, no
 	}
 });
 
+test("e2e: a thumbs-up on the agent's own voice reply on Discord is registered, not answered — the agent is told at its next turn in that chat, as the set ended up and with the words it spoke; a stranger's and one on the owner's own message are nothing", { timeout: 120_000 }, async () => {
+	const profile = "e2e-discord-reaction";
+	rmProfile(profile);
+	const model = new FakeModelServer();
+	const discord = new FakeDiscord();
+	const tts = new FakeTts();
+	await Promise.all([model.start(), discord.start(), tts.start()]);
+	const bot = spawnBot({ profile, modelPort: model.port, discordPort: discord.port, ttsUrl: `http://127.0.0.1:${tts.port}` });
+	try {
+		await bot.waitUp();
+		await until(() => discord.identifies >= 1, "the gateway IDENTIFY");
+		// A stranger has written before, so Discord knows them and would report their reaction too.
+		discord.sendDm(STRANGER_ID, longMessage("Let me in"));
+		model.chatReply = () => "I'm Juno.";
+		const question = discord.sendDm(OWNER_ID, longMessage("what is your name?"));
+		await until(() => discord.voiceMessages.length === 1, "the voice answer");
+		assert.equal(tts.spoken.at(-1), "I'm Juno.");
+		const voice = discord.voiceMessages[0]!.id;
+		const typing = discord.typingCalls.length;
+		const requests = model.chatRequests.length;
+
+		// The owner's thumbs-up on that voice reply, then a second emoji on it: registered quietly. Nothing
+		// runs, nothing is posted, nothing shows.
+		discord.sendReaction(OWNER_ID, voice, "👍");
+		discord.sendReaction(OWNER_ID, voice, "🎉");
+		// Not the agent's to know: a stranger's, and a reaction on the owner's own message.
+		discord.sendReaction(STRANGER_ID, voice, "❤️");
+		discord.sendReaction(OWNER_ID, question, "❤️");
+		await new Promise((resolve) => setTimeout(resolve, 1500));
+		assert.equal(model.chatRequests.length, requests, "a note starts no turn");
+		assert.equal(discord.voiceMessages.length + discord.textMessages.length, 1, "and is owed no reply");
+		assert.equal(discord.typingCalls.length, typing, "and shows no typing");
+		assert.match(bot.output, /\[discord\/900000000000000010\] owner-e2e: \(owner-e2e reacted 👍 to your message: "I'm Juno\."\) — noted for the next turn, not answered\n/);
+
+		// The owner's next message in that chat is the turn that is told — once, as the set ended up, with the words that were spoken.
+		model.chatReply = () => "Cold, and getting colder.";
+		discord.sendDm(OWNER_ID, longMessage("and the weather?"));
+		await until(() => discord.voiceMessages.length === 2, "the answer to the message", 30_000, () => bot.output);
+		assert.equal(model.chatRequests.length, requests + 1);
+		const told = JSON.stringify(model.chatRequests.at(-1)!.messages);
+		// The request is JSON, so the note's quote marks are escaped there; the note and the message are one input.
+		assert.match(told, /\(owner-e2e reacted 👍 🎉 to your message: \\?"I'm Juno\\?\.\\?"\)\\n/, "the note in front of the message");
+		assert.doesNotMatch(told, /reacted ❤/, "never a stranger's, nor one on the owner's own message");
+
+		// A reaction given and taken back before the next turn is never told.
+		const second = discord.voiceMessages[1]!.id;
+		discord.sendReaction(OWNER_ID, second, "❤️");
+		discord.sendReaction(OWNER_ID, second, "❤️", true);
+		model.chatReply = () => "Warmer, they say.";
+		discord.sendDm(OWNER_ID, longMessage("and tomorrow?"));
+		await until(() => discord.voiceMessages.length === 3, "the last answer", 30_000, () => bot.output);
+		assert.doesNotMatch(JSON.stringify(model.chatRequests.at(-1)!.messages), /reacted ❤/, "the note was taken back");
+		const code = await bot.stop();
+		assert.equal(code, 0);
+	} finally {
+		await bot.stop().catch(() => {});
+		await Promise.all([model.close(), discord.close(), tts.close()]);
+		rmProfile(profile);
+	}
+});
+
 test("e2e: voice service down — a speakable reply arrives as text on every channel, and nothing hangs", { timeout: 120_000 }, async () => {
 	const profile = "e2e-voice-down";
 	rmProfile(profile);

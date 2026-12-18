@@ -3,10 +3,19 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Client, Message } from "discord.js";
+import type { Client, Message, MessageReaction, User } from "discord.js";
 import { GatewayIntentBits, MessageFlags } from "discord.js";
 import { wavWaveform } from "../audio.js";
-import { DISCORD_MAX_LENGTH, DiscordTransport, chunk, classify, describe, stripBotMention, type Allow } from "./discord.js";
+import {
+	DISCORD_MAX_LENGTH,
+	DiscordTransport,
+	chunk,
+	classify,
+	classifyReaction,
+	describe,
+	stripBotMention,
+	type Allow,
+} from "./discord.js";
 
 const OWNER = "owner-1";
 const BOT = "bot-1";
@@ -42,6 +51,28 @@ function message(partial: {
 		},
 		mentions: { has: (who: string) => (partial.mentionsBot ?? false) && who === BOT },
 	} as unknown as Message;
+}
+
+/** A discord.js MessageReaction and the user who reacted, as far as the transport reads them. The message is the bot's unless told otherwise. */
+function reaction(
+	partial: { messageId: string; emoji: string; authorId?: string; content?: string; channelId?: string; threadOf?: string; dm?: boolean },
+	who: { id?: string; bot?: boolean } = {},
+) {
+	const msg = message({
+		id: partial.messageId,
+		content: partial.content ?? "words of an earlier reply",
+		authorId: partial.authorId ?? BOT,
+		channelId: partial.channelId,
+		threadOf: partial.threadOf,
+		dm: partial.dm,
+	});
+	const custom = /^:([^:]+):$/.exec(partial.emoji);
+	const user = { id: who.id ?? OWNER, bot: who.bot ?? false, displayName: `Name of ${who.id ?? OWNER}` };
+	return {
+		message: msg,
+		user: user as unknown as User,
+		reaction: { message: msg, emoji: custom ? { id: "emoji-1", name: custom[1]! } : { id: null, name: partial.emoji } } as unknown as MessageReaction,
+	};
 }
 
 test("classify: a DM from an allowed user is for the agent", () => {
@@ -159,6 +190,8 @@ class FakeClient extends EventEmitter {
 	sent: Array<{ channel: string; content: string }> = [];
 	/** Every channel.send call with its full options, voice bubbles included. */
 	readonly sendPayloads: Array<{ channel: string; options: { content?: string; flags?: unknown[]; files?: unknown } }> = [];
+	/** The id given to each message this client "sent", in order — what Discord answers a post with. */
+	readonly sentIds: string[] = [];
 	typingCalls: Record<string, number> = {};
 	readonly channels = { fetch: async (id: string) => this.channel(id) };
 	channel(id: string) {
@@ -167,8 +200,11 @@ class FakeClient extends EventEmitter {
 			isDMBased: () => true, // the tests only ever use DM channels
 			isTextBased: () => true,
 			send: async (options: { content?: string }) => {
+				const sent = `sent-${this.sentIds.length + 1}`;
+				this.sentIds.push(sent);
 				this.sendPayloads.push({ channel: id, options });
 				this.sent.push({ channel: id, content: options.content ?? "" });
+				return { id: sent };
 			},
 			sendTyping: async () => void (this.typingCalls[id] = (this.typingCalls[id] ?? 0) + 1),
 		};
@@ -421,6 +457,151 @@ test("transport: configured channels request the Message Content intent, the fal
 	assert.ok(!clientOf(new DiscordTransport({ token: "t", allowedUserIds: [OWNER] })).has(GatewayIntentBits.MessageContent));
 });
 
+test("transport: the reaction intents are requested in both modes — they are standard ones, no Portal toggle", () => {
+	const clientOf = (t: DiscordTransport) => (t as unknown as { client: Client }).client.options.intents;
+	for (const allowedChannelIds of [[], ["room-1"]]) {
+		const intents = clientOf(new DiscordTransport({ token: "t", allowedUserIds: [OWNER], allowedChannelIds }));
+		assert.ok(intents.has(GatewayIntentBits.GuildMessageReactions), "guild reactions");
+		assert.ok(intents.has(GatewayIntentBits.DirectMessageReactions), "DM reactions");
+	}
+});
+
+test("classifyReaction: an allowed user's emoji on a message of the agent's is a note, carrying the agent's words", () => {
+	const { message: own } = reaction({ messageId: "m1", emoji: "👍" });
+	const change = { message: own, userId: OWNER, username: "Owner", emojis: ["👍"] };
+	assert.deepEqual(classifyReaction(change, baseAllow, "I'm Juno."), {
+		ok: true,
+		message: { chatId: "dm-1", messageId: "rm1", userId: OWNER, username: "Owner", text: '(Owner reacted 👍 to your message: "I\'m Juno.")', note: true },
+	});
+	// No words were written down (a voice bubble nobody remembered): the note still says whose message it was.
+	const noWords = classifyReaction(change, baseAllow, "");
+	assert.ok(noWords.ok);
+	assert.equal(noWords.message.text, "(Owner reacted 👍 to an earlier message of yours)");
+	// An emptied set is an empty note: it takes the earlier one back.
+	const emptied = classifyReaction({ ...change, emojis: [] }, baseAllow, "I'm Juno.");
+	assert.ok(emptied.ok);
+	assert.equal(emptied.message.text, "");
+});
+
+test("classifyReaction: refuses what is not the agent's to know", () => {
+	const { message: own } = reaction({ messageId: "m1", emoji: "👍" });
+	const change = { message: own, userId: OWNER, username: "Owner", emojis: ["👍"] };
+	assert.deepEqual(classifyReaction({ ...change, userId: BOT }, baseAllow, ""), { ok: false, reason: "own reaction" });
+	assert.deepEqual(classifyReaction({ ...change, userId: "stranger-9" }, baseAllow, ""), { ok: false, reason: "user not allowed" });
+	// On someone else's message.
+	const { message: theirs } = reaction({ messageId: "m2", emoji: "👍", authorId: OWNER });
+	assert.deepEqual(classifyReaction({ ...change, message: theirs }, baseAllow, ""), { ok: false, reason: "not the agent's message" });
+	// Channel mode: a channel the agent does not serve, even on its own message there; a thread of one it does.
+	const rooms: Allow = { ...baseAllow, channelIds: new Set(["room-1"]) };
+	const { message: elsewhere } = reaction({ messageId: "m3", emoji: "👍", dm: false, channelId: "room-2" });
+	assert.deepEqual(classifyReaction({ ...change, message: elsewhere }, rooms, ""), { ok: false, reason: "channel not allowed" });
+	const { message: thread } = reaction({ messageId: "m4", emoji: "👍", dm: false, channelId: "thread-9", threadOf: "room-1" });
+	assert.ok(classifyReaction({ ...change, message: thread }, rooms, "").ok);
+	// Without a channel list the agent serves every chat: it only posts where it was addressed.
+	assert.ok(classifyReaction({ ...change, message: elsewhere }, baseAllow, "").ok);
+});
+
+/** A started transport whose handler only records what it is handed, as the core's does for a note. */
+async function listening(extra: { client?: FakeClient; allowedChannelIds?: string[] } = {}) {
+	const client = extra.client ?? new FakeClient();
+	const received: Array<{ chatId: string; messageId: string; text: string; note?: true }> = [];
+	const transport = new DiscordTransport({ token: "t", allowedUserIds: [OWNER], client: client as unknown as Client, typingIntervalMs: 5, allowedChannelIds: extra.allowedChannelIds });
+	await transport.start(async (msg) => void received.push(msg));
+	return { client, received, transport };
+}
+
+test("transport: an allowed user's emoji on the agent's message is handed over as a note — told as the set stands, typing nothing, owed nothing", async () => {
+	const { client, received, transport } = await listening();
+	try {
+		const thumbs = reaction({ messageId: "m1", content: "I'm Juno.", emoji: "👍" });
+		const party = reaction({ messageId: "m1", content: "I'm Juno.", emoji: "🎉" });
+		client.emit("messageReactionAdd", thumbs.reaction, thumbs.user);
+		assert.deepEqual(received, [
+			{ chatId: "dm-1", messageId: "rm1", userId: OWNER, username: `Name of ${OWNER}`, text: '(Name of owner-1 reacted 👍 to your message: "I\'m Juno.")', note: true },
+		]);
+		// A second emoji, then the first taken off: told again as the set stands, under the same name, so the last telling is the one that counts.
+		client.emit("messageReactionAdd", party.reaction, party.user);
+		client.emit("messageReactionRemove", thumbs.reaction, thumbs.user);
+		assert.deepEqual(received.slice(1).map((m) => m.text), [
+			'(Name of owner-1 reacted 👍 🎉 to your message: "I\'m Juno.")',
+			'(Name of owner-1 reacted 🎉 to your message: "I\'m Juno.")',
+		]);
+		// The last one taken off: an empty note takes it back.
+		client.emit("messageReactionRemove", party.reaction, party.user);
+		assert.deepEqual(received.at(-1), { chatId: "dm-1", messageId: "rm1", userId: OWNER, username: `Name of ${OWNER}`, text: "", note: true });
+		assert.deepEqual(client.typingCalls, {}, "a note types nothing");
+		assert.deepEqual(client.sent, [], "and is owed no reply");
+	} finally {
+		await transport.stop();
+	}
+});
+
+test("transport: a stranger's emoji, one on the owner's own message and one from a bot are nothing to the agent — and are not kept", async () => {
+	const { client, received, transport } = await listening();
+	try {
+		const onBotMessage = reaction({ messageId: "m1", emoji: "👍" });
+		const byStranger = reaction({ messageId: "m1", emoji: "👍" }, { id: "stranger-9" });
+		const byBot = reaction({ messageId: "m1", emoji: "👍" }, { bot: true });
+		const onOwnMessage = reaction({ messageId: "m2", emoji: "👍", authorId: OWNER });
+		client.emit("messageReactionAdd", byStranger.reaction, byStranger.user);
+		client.emit("messageReactionAdd", byBot.reaction, byBot.user);
+		client.emit("messageReactionAdd", onOwnMessage.reaction, onOwnMessage.user);
+		assert.deepEqual(received, []);
+		// Nothing was kept for them: clearing every reaction off the message later has nothing to tell or take back.
+		client.emit("messageReactionRemoveAll", onBotMessage.message);
+		assert.deepEqual(received, []);
+	} finally {
+		await transport.stop();
+	}
+});
+
+test("transport: a bulk removal updates the note — one emoji cleared from the message, then every reaction on it", async () => {
+	const { client, received, transport } = await listening();
+	try {
+		const thumbs = reaction({ messageId: "m1", content: "I'm Juno.", emoji: "👍" });
+		const party = reaction({ messageId: "m1", content: "I'm Juno.", emoji: "🎉" });
+		client.emit("messageReactionAdd", thumbs.reaction, thumbs.user);
+		client.emit("messageReactionAdd", party.reaction, party.user);
+		client.emit("messageReactionRemoveEmoji", thumbs.reaction); // e.g. a custom emoji deleted from the server
+		assert.equal(received.at(-1)?.text, '(Name of owner-1 reacted 🎉 to your message: "I\'m Juno.")');
+		client.emit("messageReactionRemoveAll", thumbs.message); // e.g. a moderator clears the message's reactions
+		assert.deepEqual(
+			received.slice(2).map((m) => m.text),
+			['(Name of owner-1 reacted 🎉 to your message: "I\'m Juno.")', ""],
+		);
+	} finally {
+		await transport.stop();
+	}
+});
+
+test("transport: a reaction on a voice reply says what was spoken — the bubble itself carries no words", async () => {
+	// Without ffmpeg the audio goes out as a plain attachment; either way the message carries no text.
+	const savedPath = process.env.PATH;
+	process.env.PATH = "/data/tmp/opencode/none";
+	const errors: string[] = [];
+	const savedError = console.error;
+	console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+	try {
+		const { client, received, transport } = await listening();
+		try {
+			await transport.deliver("dm-1", { text: "I'm Juno.", audio: { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" } });
+			const bubble = client.sentIds[0]!;
+			assert.equal(client.sent.at(-1)?.content, "", "the message on the wire has no words");
+			const thumbs = reaction({ messageId: bubble, content: "", emoji: "👍" });
+			client.emit("messageReactionAdd", thumbs.reaction, thumbs.user);
+			assert.deepEqual(
+				received.map((m) => [m.messageId, m.text]),
+				[[`r${bubble}`, '(Name of owner-1 reacted 👍 to your message: "I\'m Juno.")']],
+			);
+		} finally {
+			await transport.stop();
+		}
+	} finally {
+		console.error = savedError;
+		process.env.PATH = savedPath;
+	}
+});
+
 test("describe: the gateway's uncoded disallowed-intents error gets plain words", () => {
 	// The portal-toggle refusal arrives as a bare Error: no code, only the message.
 	const plain = describe(new Error("Used disallowed intents"));
@@ -508,7 +689,7 @@ test("transport: a voice message Discord refuses still goes out as a regular att
 					if (options.files && this.refuseAttachments) throw new Error("Missing Permissions");
 					if (!options.files && !options.flags?.length && this.refuseText) throw new Error("Missing Permissions");
 					if (options.flags?.length) throw new Error("50013: Missing Permissions");
-					await base.send(options);
+					return base.send(options);
 				},
 			};
 		}

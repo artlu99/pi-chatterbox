@@ -2,6 +2,8 @@ import type { InboundMessage, Transport } from "./transport/types.js";
 
 /** How many notes are held for one chat's next turn; past that, the oldest are let go. */
 export const NOTES_KEPT = 20;
+/** How many of the agent's own messages a channel remembers for a reaction on them; past that, the oldest are let go. */
+export const OWN_MESSAGES_KEPT = 500;
 
 /**
  * The line the agent is told when someone reacts to a message of its own — the same on every channel

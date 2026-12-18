@@ -6,8 +6,11 @@ import {
 	MessageFlags,
 	PermissionsBitField,
 	type Message,
+	type MessageReaction,
+	type User,
 } from "discord.js";
 import { wavDuration, wavToOpusOgg, wavWaveform } from "../audio.js";
+import { OWN_MESSAGES_KEPT, reactionNote } from "../notes.js";
 import type { InboundMessage, OutboundReply, Transport } from "./types.js";
 
 /** Discord rejects message content longer than this many characters. */
@@ -59,6 +62,18 @@ export function stripBotMention(content: string, botId: string): string {
 }
 
 /**
+ * Whether the agent serves a chat: DMs always. With channels configured, those channels — a thread
+ * hanging off one counts too — and no other server channel. Without a channel list, every server
+ * channel: there the agent only posts where it was addressed, so anything of its own in one was asked for.
+ */
+function served(channel: Message["channel"], allow: Allow): boolean {
+	if (channel.isDMBased() || allow.channelIds.size === 0) return true;
+	// A thread's own id is its channelId, so the parent channel decides. (A plain channel's
+	// parentId is its category, which must not match.)
+	return allow.channelIds.has(channel.id) || (channel.isThread() && allow.channelIds.has(channel.parentId ?? ""));
+}
+
+/**
  * Decide whether a message is for the agent, and shape it if so. With channels configured,
  * any message in one of them counts — a thread hanging off one too — and nothing else on a
  * server does. Otherwise: a DM or an @mention. Either way, only allowlisted users get through.
@@ -66,18 +81,9 @@ export function stripBotMention(content: string, botId: string): string {
 export function classify(message: Message, allow: Allow): Verdict {
 	if (message.author.bot || message.author.id === allow.botId) return { ok: false, reason: "bot" };
 	const dm = message.channel.isDMBased();
-	if (dm || allow.channelIds.size === 0) {
-		// DMs are always served; with no channel list, an @mention from anywhere is for the agent.
-		if (!dm && !message.mentions.has(allow.botId)) return { ok: false, reason: "not addressed" };
-	} else {
-		// Channel mode: every message in a configured channel is for the agent, mention or not.
-		// A thread's own id is its channelId, so the parent channel decides. (A plain channel's
-		// parentId is its category, which must not match.)
-		const inAllowed =
-			allow.channelIds.has(message.channelId) ||
-			(message.channel.isThread() && allow.channelIds.has(message.channel.parentId ?? ""));
-		if (!inAllowed) return { ok: false, reason: "channel not allowed" };
-	}
+	if (!served(message.channel, allow)) return { ok: false, reason: "channel not allowed" };
+	// DMs are always served; with no channel list, an @mention from anywhere is for the agent.
+	if (!dm && allow.channelIds.size === 0 && !message.mentions.has(allow.botId)) return { ok: false, reason: "not addressed" };
 	if (!allow.userIds.has(message.author.id)) return { ok: false, reason: "user not allowed" };
 	const text = stripBotMention(message.content, allow.botId);
 	if (!text) return { ok: false, reason: "empty" };
@@ -91,6 +97,45 @@ export function classify(message: Message, allow: Allow): Verdict {
 			text,
 		},
 	};
+}
+
+/** What a reaction change tells `classifyReaction()`: the message it is on, who reacted, and that user's whole set there, as it stands now. */
+export interface ReactionChange {
+	message: Message;
+	userId: string;
+	username: string;
+	/** The user's whole set on that message, after this change. Empty: the note takes the earlier one back. */
+	emojis: readonly string[];
+}
+
+/**
+ * Decide whether a reaction is for the agent, and shape it if so: an allowed user, in a chat it
+ * serves, on a message of the agent's own. What comes out is a note (`InboundMessage.note`): told at
+ * the agent's next turn, never answered. `ownText` is that message as the agent said it, or ""
+ * when its words were not written down (a voice reply nobody remembered the words of).
+ */
+export function classifyReaction(change: ReactionChange, allow: Allow, ownText: string): Verdict {
+	const { message } = change;
+	if (message.author.id !== allow.botId) return { ok: false, reason: "not the agent's message" };
+	if (change.userId === allow.botId) return { ok: false, reason: "own reaction" };
+	if (!served(message.channel, allow)) return { ok: false, reason: "channel not allowed" };
+	if (!allow.userIds.has(change.userId)) return { ok: false, reason: "user not allowed" };
+	return {
+		ok: true,
+		message: {
+			chatId: message.channelId,
+			messageId: `r${message.id}`, // what the note is about — the agent's message — so its later changes replace it
+			userId: change.userId,
+			username: change.username,
+			text: change.emojis.length ? reactionNote(change.username, change.emojis, ownText) : "",
+			note: true,
+		},
+	};
+}
+
+/** An emoji as the agent should read it: a custom one as :name:, a Unicode one as itself. */
+function emojiOf(emoji: MessageReaction["emoji"]): string {
+	return emoji.id ? `:${emoji.name}:` : (emoji.name ?? emoji.toString());
 }
 
 /**
@@ -168,6 +213,17 @@ export class DiscordTransport implements Transport {
 	 * expired claims falls back to decrementing, which can never leak a forever-typing state.
 	 */
 	private readonly claims = new Map<string, number[]>();
+	/**
+	 * The agent's voice replies by message id and the words spoken. A voice bubble carries no text, so a
+	 * reaction on one can only say what it was put on because `deliver` remembered it here.
+	 */
+	private readonly spoken = new Map<string, string>();
+	/**
+	 * Per chat, per message of the agent's, per user: that user's emoji there and their name. Discord
+	 * reports one emoji at a time, where Apron sends the whole set; the note tells the set as it ended
+	 * up, so it has to be kept here.
+	 */
+	private readonly sets = new Map<string, Map<string, Map<string, { name: string; emojis: ReadonlySet<string> }>>>();
 	private stopped = false;
 
 	constructor(options: DiscordOptions) {
@@ -189,8 +245,15 @@ export class DiscordTransport implements Transport {
 		// privileged Message Content intent. Channel mode needs it — without the intent,
 		// non-mention messages arrive with empty content — so it is requested whenever
 		// channels are configured. Not enabled on the Developer Portal, login fails and
-		// describe() explains.
-		const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages];
+		// describe() explains. The reaction intents are standard ones — no Portal toggle — and
+		// only ever bring a note: a reaction on a message the agent posted (see `reacted`).
+		const intents = [
+			GatewayIntentBits.Guilds,
+			GatewayIntentBits.GuildMessages,
+			GatewayIntentBits.DirectMessages,
+			GatewayIntentBits.GuildMessageReactions,
+			GatewayIntentBits.DirectMessageReactions,
+		];
 		if (channelIds.size > 0) intents.push(GatewayIntentBits.MessageContent);
 		this.client = options.client ?? new Client({ intents, ...(options.apiBase ? { rest: { api: options.apiBase } } : {}) });
 		this.typingIntervalMs = options.typingIntervalMs ?? TYPING_MS - 1_000;
@@ -208,6 +271,12 @@ export class DiscordTransport implements Transport {
 	async start(onMessage: (msg: InboundMessage) => Promise<void>, onEnd?: () => void): Promise<void> {
 		this.onMessage = onMessage;
 		this.client.on(Events.MessageCreate, (message) => void this.receive(message));
+		// A reaction on a message the agent posted is a note for its next turn, never a turn.
+		this.client.on(Events.MessageReactionAdd, (reaction, user) => this.reacted(reaction as MessageReaction, user as User, 1));
+		this.client.on(Events.MessageReactionRemove, (reaction, user) => this.reacted(reaction as MessageReaction, user as User, -1));
+		// Bulk removals — every reaction on a message, or one emoji everywhere — so a note never keeps an emoji that is gone.
+		this.client.on(Events.MessageReactionRemoveEmoji, (reaction) => this.cleared(reaction.message as Message, emojiOf((reaction as MessageReaction).emoji)));
+		this.client.on(Events.MessageReactionRemoveAll, (message) => this.cleared(message as Message)); // partials are never enabled: these are whole messages
 		this.client.on(Events.ClientReady, (client) => {
 			const bot = client.user;
 			const permissions = new PermissionsBitField([
@@ -270,7 +339,7 @@ export class DiscordTransport implements Transport {
 		const why = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 		try {
 			const ogg = await wavToOpusOgg(data);
-			await channel.send({
+			const sent = await channel.send({
 				flags: [MessageFlags.IsVoiceMessage],
 				files: [
 					{
@@ -282,13 +351,15 @@ export class DiscordTransport implements Transport {
 					},
 				],
 			});
+			this.remember(sent?.id, reply.text); // the bubble carries no words; a reaction on it needs them
 			return;
 		} catch (error) {
 			// Either step: without ffmpeg the WAV is all there is, and a voice message Discord refuses still plays as a regular attachment.
 			console.error(`[discord] voice message not sent (${why(error)}); sending the WAV as a regular file instead`);
 		}
 		try {
-			await channel.send({ files: [{ attachment: Buffer.from(data), name }] });
+			const attached = await channel.send({ files: [{ attachment: Buffer.from(data), name }] });
+			this.remember(attached?.id, reply.text);
 			return;
 		} catch (error) {
 			console.error(`[discord] the audio was refused as an attachment too (${why(error)}); sending the text`);
@@ -331,6 +402,75 @@ export class DiscordTransport implements Transport {
 		const tick = () => void channel.sendTyping().catch(() => {});
 		tick();
 		this.typing.set(chatId, { waiting: 1, timer: setInterval(tick, this.typingIntervalMs) });
+	}
+
+	/**
+	 * A reaction put on a message of the agent's, or taken off: a note, so nothing runs here — no
+	 * typing, no reply (`classifyReaction`). Only this process's memory is asked: discord.js reports a
+	 * reaction solely for a message it holds, so one on a reply from before the last start is never told.
+	 */
+	private reacted(reaction: MessageReaction, user: User, change: 1 | -1): void {
+		if (this.stopped || !this.onMessage || user.bot) return; // as for messages: no bot answers a bot
+		const message = reaction.message as Message; // typed as possibly partial; never is, while partials stay off
+		const emojis = new Set(this.sets.get(message.channelId)?.get(message.id)?.get(user.id)?.emojis);
+		const emoji = emojiOf(reaction.emoji);
+		if (change > 0) emojis.add(emoji);
+		else emojis.delete(emoji);
+		if (this.tell(message, user.id, user.displayName, emojis)) this.keep(message, user.id, user.displayName, emojis);
+	}
+
+	/** Every reaction left a message (`emoji` unset), or one emoji taken off it everywhere: the sets kept for it change the same way. */
+	private cleared(message: Message, emoji?: string): void {
+		if (this.stopped) return;
+		const users = this.sets.get(message.channelId)?.get(message.id);
+		for (const [userId, { name, emojis: kept }] of [...(users ?? [])]) {
+			const emojis = new Set(kept);
+			if (emoji) emojis.delete(emoji);
+			else emojis.clear();
+			this.tell(message, userId, name, emojis);
+			this.keep(message, userId, name, emojis);
+		}
+	}
+
+	/**
+	 * Tell the agent about a user's set on one message, if it is the agent's to know (`classifyReaction`):
+	 * the note in their next turn's place. A voice bubble's words come from what `deliver` remembered.
+	 * Returns whether it was told.
+	 */
+	private tell(message: Message, userId: string, username: string, emojis: ReadonlySet<string>): boolean {
+		if (!this.onMessage) return false;
+		const change: ReactionChange = { message, userId, username, emojis: [...emojis] };
+		const words = this.spoken.get(message.id) ?? message.content ?? "";
+		const verdict = classifyReaction(change, { ...this.allow, botId: this.client.user?.id ?? "" }, words);
+		if (verdict.ok) void this.onMessage(verdict.message).catch((error) => console.error("[discord] handler failed:", error));
+		return verdict.ok;
+	}
+
+	/** Keep a user's set for a message, or forget it once it is empty. */
+	private keep(message: Message, userId: string, name: string, emojis: ReadonlySet<string>): void {
+		if (emojis.size) this.usersOn(message).set(userId, { name, emojis });
+		else this.sets.get(message.channelId)?.get(message.id)?.delete(userId);
+	}
+
+	/** The users who hold a reaction on a message of the agent's in this chat, by id — made on first use. */
+	private usersOn(message: Message): Map<string, { name: string; emojis: ReadonlySet<string> }> {
+		let chat = this.sets.get(message.channelId);
+		if (!chat) {
+			chat = new Map();
+			this.sets.set(message.channelId, chat);
+		}
+		let users = chat.get(message.id);
+		if (!users) {
+			users = new Map();
+			chat.set(message.id, users);
+		}
+		return users;
+	}
+
+	private remember(id: string | undefined, text: string): void {
+		if (!id) return;
+		this.spoken.set(id, text);
+		if (this.spoken.size > OWN_MESSAGES_KEPT) this.spoken.delete(this.spoken.keys().next().value!);
 	}
 
 	private typingDone(chatId: string): void {

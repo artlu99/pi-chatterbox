@@ -153,11 +153,14 @@ function lastUserText(body: Record<string, unknown>): string {
 }
 
 export interface SentText {
+	/** The id the fake answered the post with — the message the agent can be reacted on. */
+	id: string;
 	channelId: string;
 	content: string;
 }
 
 export interface SentVoice {
+	id: string;
 	channelId: string;
 	/** The multipart payload_json: flags, and the attachments' duration/waveform metadata. */
 	payload: Record<string, unknown>;
@@ -256,6 +259,19 @@ export class FakeDiscord {
 		return id;
 	}
 
+	/**
+	 * A reaction event over the gateway, as Discord sends it for a message the bot holds in memory
+	 * (discord.js reports nothing for one it does not). The reactor must be a user the bot has seen.
+	 */
+	sendReaction(authorId: string, messageId: string, emoji: string, remove = false): void {
+		this.dispatch(remove ? "MESSAGE_REACTION_REMOVE" : "MESSAGE_REACTION_ADD", {
+			user_id: authorId,
+			channel_id: DM_CHANNEL_ID,
+			message_id: messageId,
+			emoji: { id: null, name: emoji },
+		});
+	}
+
 	private dispatch(t: string, d: unknown): void {
 		const entry = this.sockets.at(-1);
 		if (!entry) throw new Error(`fake gateway: no connection to dispatch ${t} on`);
@@ -294,13 +310,15 @@ export class FakeDiscord {
 				if (file instanceof File) {
 					// A voice bubble: one message, one attachment, no text content.
 					const bytes = Buffer.from(await file.arrayBuffer());
-					this.voiceMessages.push({ channelId: DM_CHANNEL_ID, payload, filename: file.name, bytes });
-					return json(res, 200, this.echoMessage("", Number(payload.flags ?? 0), [{ filename: file.name }]));
+					const echoed = this.echoMessage("", Number(payload.flags ?? 0), [{ filename: file.name }]);
+					this.voiceMessages.push({ id: String(echoed.id), channelId: DM_CHANNEL_ID, payload, filename: file.name, bytes });
+					return json(res, 200, echoed);
 				}
 			} else {
 				const body = JSON.parse((await readBody(req)).toString("utf8") || "{}") as { content?: string };
-				this.textMessages.push({ channelId: DM_CHANNEL_ID, content: body.content ?? "" });
-				return json(res, 200, this.echoMessage(body.content ?? "", 0, []));
+				const echoed = this.echoMessage(body.content ?? "", 0, []);
+				this.textMessages.push({ id: String(echoed.id), channelId: DM_CHANNEL_ID, content: body.content ?? "" });
+				return json(res, 200, echoed);
 			}
 		}
 		json(res, 404, { message: `e2e fake discord has no route for ${req.method} ${path}` });
