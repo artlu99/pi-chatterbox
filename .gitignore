@@ -7,3 +7,7 @@ workspace/
 # Voice-clone files live outside the repo (pocket-tts voices dir): a working-tree snapshot captured the old tensors/ once, 115 MB of .git
 *.safetensors
 tensors/
+# Editor swap and backup files: a harness snapshot once captured .env.swp — only its header, but a full one holds the file
+*.swp
+*.swo
+*~
