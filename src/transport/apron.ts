@@ -9,6 +9,8 @@ const DENIED = -32001;
 const RETRY_AFTER = -32002;
 /** How long the server shows the agent typing after one `activity` frame; refreshed while a turn runs. */
 const TYPING_SECONDS = 8;
+/** How many of the agent's own messages are remembered for a reaction on them. */
+const OWN_MESSAGES_KEPT = 500;
 const AGENT = "pi-chatterbox";
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);
@@ -38,6 +40,15 @@ export interface ApronMessage {
 	from?: { user_id: string; name?: string };
 	body?: { text?: string; embeds?: Array<{ url?: string }> };
 	deleted?: boolean;
+}
+
+/** A `reactions` notification's params (§4.7): who set which emoji on one message. */
+export interface ApronReactions {
+	log_id?: string;
+	message_id?: string;
+	room_id?: string;
+	/** One element per user, each that user's complete set; a live broadcast carries one. */
+	reactions?: Array<{ from?: { user_id: string; name?: string }; emojis?: string[] }>;
 }
 
 /** Who may talk, and where the agent lives. */
@@ -71,6 +82,42 @@ export function classify(message: ApronMessage, allow: Allow): Verdict {
 			userId: from.user_id,
 			username: from.name || from.user_id,
 			text,
+		},
+	};
+}
+
+/** The agent's own message, shortened for the line that says a reaction was put on it. */
+const snippet = (text: string): string => {
+	const chars = [...text.replace(/\s+/g, " ").trim()];
+	return chars.length > 160 ? `${chars.slice(0, 160).join("")}…` : chars.join("");
+};
+
+/**
+ * Decide whether a reaction broadcast is for the agent, and shape it if so: an allowed user, in a room
+ * it lives in, putting emoji on a message of the agent's own. `ownText` is that message's text — ""
+ * when none was written down (a voice reply), undefined when the message is not the agent's. Taking
+ * emoji away is not an event.
+ */
+export function classifyReaction(record: ApronReactions, allow: Allow, ownText: string | undefined): Verdict {
+	const set = record.reactions?.[0];
+	const from = set?.from;
+	if (!record.log_id || !record.message_id || !from) return { ok: false, reason: "incomplete" };
+	if (from.user_id === allow.me) return { ok: false, reason: "own reaction" };
+	if (!record.room_id || !allow.roomIds.includes(record.room_id)) return { ok: false, reason: "room not allowed" };
+	if (!allow.userIds.has(from.user_id)) return { ok: false, reason: "user not allowed" };
+	// The server stores each emoji fully qualified (§4.7); the variation selector is noise to a reader.
+	const emojis = [...new Set((set.emojis ?? []).map((emoji) => emoji.replace(/\uFE0F/g, "")))].filter(Boolean);
+	if (emojis.length === 0) return { ok: false, reason: "taken away" };
+	if (ownText === undefined) return { ok: false, reason: "not the agent's message" };
+	const username = from.name || from.user_id;
+	return {
+		ok: true,
+		message: {
+			chatId: record.room_id,
+			messageId: `r${record.log_id}`, // the change's own durable id; the `r` keeps a reply from quoting it as a message
+			userId: from.user_id,
+			username,
+			text: `(${username} reacted ${emojis.join(" ")} to ${ownText ? `your message: "${snippet(ownText)}"` : "an earlier message of yours"})`,
 		},
 	};
 }
@@ -138,7 +185,8 @@ interface HistoryResult {
 /**
  * Apron (apron.chat): a self-hosted chat server spoken to over one WebSocket, with JSON frames in the
  * shape of JSON-RPC. The agent signs in with a token, joins its rooms, and receives every message
- * posted in them — its own included, which it ignores.
+ * posted in them — its own included, which it ignores — and every reaction, of which it takes notice
+ * only when an allowed user puts one on a message of its own.
  *
  * What the server expects of a client, and what it gives back (checked against apron-go/11):
  * ping every `server.ping` seconds, or a connection that fell silent is closed; only joined rooms are
@@ -184,6 +232,8 @@ export class ApronTransport implements Transport {
 	private lastLogId = 0;
 	/** Message ids handed over live in this process, so a replay never hands them over twice. */
 	private readonly handedOver = new Set<string>();
+	/** The agent's own messages by id and their text ("" for audio), so a reaction on one can say what it was put on. */
+	private readonly mine = new Map<string, string>();
 	private pingTimer: ReturnType<typeof setInterval> | undefined;
 	private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Per room: how many turns are in flight and the timer that keeps the typing indicator on. */
@@ -297,6 +347,7 @@ export class ApronTransport implements Transport {
 			console.error("[apron] MP3 encoding failed, uploading the WAV as it is:", error instanceof Error ? error.message : error);
 		}
 		const posted = await this.request<PostResult>("message", { ...this.addressing(chatId, reply), body: { embeds: [{ kind: "upload", title: name }] } }, key && `audio-${key}`);
+		this.own(posted.message_id, text); // the room never sees this text, so no echo of the post can tell what was said
 		const writeUrl = posted.embeds?.[0]?.write_url;
 		if (!writeUrl) {
 			if (!key) throw new Error("Apron took the message but returned no upload URL for its audio");
@@ -338,15 +389,46 @@ export class ApronTransport implements Transport {
 	 * message too old to be among them was posted long enough ago to count.
 	 */
 	private async settled(chatId: string, messageId: string): Promise<boolean> {
-		const page = await this.request<HistoryResult>("history", { room_id: chatId, limit: 200 });
-		const newest = (page.messages ?? []).filter((m) => m.message_id === messageId).at(-1); // ascending: the last is the newest
+		const newest = await this.snapshot(chatId, messageId);
 		return !newest || newest.deleted === true || Boolean(newest.body?.embeds?.[0]?.url || newest.body?.text);
+	}
+
+	/** A message's newest snapshot among the room's newest records; undefined when it is older than they are. */
+	private async snapshot(chatId: string, messageId: string): Promise<ApronMessage | undefined> {
+		const page = await this.request<HistoryResult>("history", { room_id: chatId, limit: 200 });
+		return (page.messages ?? []).filter((m) => m.message_id === messageId).at(-1); // ascending: the last is the newest
+	}
+
+	/** One of the agent's own messages, by id, with what it said ("" for audio). The newest are kept; an older one is read back from the room. */
+	private own(messageId: string | undefined, text: string): void {
+		if (!messageId) return;
+		this.mine.set(messageId, text);
+		if (this.mine.size > OWN_MESSAGES_KEPT) this.mine.delete(this.mine.keys().next().value!);
+	}
+
+	/**
+	 * A reaction broadcast: for the agent when an allowed user put emoji on a message of its own
+	 * (`classifyReaction`). Which messages are its own is what this process posted; one posted before
+	 * the last start is looked up in the room's records.
+	 */
+	private reacted(record: ApronReactions): void {
+		if (this.stopped || !this.onMessage) return;
+		const allow = { me: this.me, userIds: this.allowedUserIds, roomIds: this.roomIds };
+		const decide = (ownText: string | undefined): void => {
+			const verdict = classifyReaction(record, allow, ownText);
+			if (verdict.ok) this.handOver(verdict.message);
+		};
+		const posted = record.message_id ? this.mine.get(record.message_id) : undefined;
+		if (posted !== undefined || !record.message_id || !record.room_id) return decide(posted);
+		void this.snapshot(record.room_id, record.message_id)
+			.then((newest) => decide(newest?.from?.user_id === this.me ? newest.body?.text?.trim() ?? "" : undefined))
+			.catch(() => decide(undefined)); // the room cannot be read: nothing is known of this message
 	}
 
 	/**
 	 * The parts of a post that say where it lands and, when it answers exactly one message of this
 	 * channel, what it answers. Apron message ids are the log positions of their creation — digits — so
-	 * a folded batch ("first..last"), or a message of another channel, is not quoted.
+	 * a folded batch ("first..last"), a reaction ("r<log id>"), or a message of another channel, is not quoted.
 	 */
 	private addressing(chatId: string, reply?: Pick<OutboundReply, "key" | "replyTo">): { room_id: string; reply_to?: { message_id: string } } {
 		return { room_id: chatId, ...(reply?.replyTo && /^\d+$/.test(reply.replyTo) ? { reply_to: { message_id: reply.replyTo } } : {}) };
@@ -416,6 +498,7 @@ export class ApronTransport implements Transport {
 		}
 		if (frame.method === "server") void this.greeted(frame.params as { auth?: string[]; title?: string; ping?: number });
 		else if (frame.method === "message") this.broadcast(frame.params as ApronMessage);
+		else if (frame.method === "reactions") this.reacted(frame.params as ApronReactions);
 		else if (frame.error && frame.id === undefined) {
 			// Not a reply: the server refusing the connection itself, such as at capacity. It may close after one.
 			if (frame.error.data?.retry_after) this.retryAfterMs = frame.error.data.retry_after * 1000;
@@ -517,10 +600,16 @@ export class ApronTransport implements Transport {
 		return { messages, position: String(position), floor };
 	}
 
-	/** A message broadcast live: new messages only, never the agent's own posts. */
+	/** A message broadcast live: new messages only, never the agent's own posts — which are remembered, for a reaction on one. */
 	private broadcast(message: ApronMessage): void {
 		if (!message) return;
 		this.lastLogId = Math.max(this.lastLogId, Number(message.log_id) || 0);
+		if (message.from?.user_id === this.me && message.message_id) {
+			// The agent's own post: a text, or text saved onto an audio one. A snapshot without text leaves what is known.
+			const text = message.body?.text?.trim();
+			if (text || !this.mine.has(message.message_id)) this.own(message.message_id, text ?? "");
+			return;
+		}
 		if (this.stopped || !this.onMessage) return;
 		const verdict = classify(message, { me: this.me, userIds: this.allowedUserIds, roomIds: this.roomIds });
 		if (!verdict.ok) {

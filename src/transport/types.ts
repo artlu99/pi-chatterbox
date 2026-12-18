@@ -25,6 +25,9 @@
  *   answered                             every reply
  * posts a redelivered    — (cannot)      key on every     —
  *   reply once                           reply
+ * notices a reaction     —              as a message     —
+ *   on the agent's own                   (no quote)
+ *   message
  * holds a live,          —              — (liveReply is declared, nobody implements it yet)
  *   replaceable message
  *
@@ -35,9 +38,12 @@
  *
  * What a channel owes the core: `deliver` settles a reply in whatever shape the
  * channel can — never nothing, unless the channel itself is broken — and
- * `send`/`deliver` reject when a message did not go out. The model is never told
- * which channel a message came from (owner decision, 2026-12-17): it holds one
- * conversation, wherever it is held.
+ * `send`/`deliver` reject when a message did not go out. Something that is not
+ * a message may still be handed over as one (Apron: a reaction on the agent's
+ * own message), under an id that is no message's and with no `position`: the
+ * reply to it then quotes nothing, and it is never replayed. The model is never
+ * told which channel a message came from (owner decision, 2026-12-17): it holds
+ * one conversation, wherever it is held.
  */
 
 /** A message on its way in. */

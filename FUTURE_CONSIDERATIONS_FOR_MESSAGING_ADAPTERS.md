@@ -153,8 +153,9 @@ by default.
 
 ### P10–P12. Later, cheap to leave room for
 
-Reactions (ack with an emoji; inbound reactions as a trigger — Apron has a push trigger for
-it). Inbound attachments and voice notes (users will send them on Telegram; today dropped as
+Reactions (ack with an emoji — the inbound half is in on Apron since 2026-12-18: an allowed
+user's emoji on the agent's own message is a turn, `classifyReaction` in `src/transport/apron.ts`;
+the outbound acknowledgement is not). Inbound attachments and voice notes (users will send them on Telegram; today dropped as
 "Text only"). A lifecycle status per transport (`connected | reconnecting | dead`) so
 "up on Discord, Slack socket dropped" is visible to the owner in one log line.
 

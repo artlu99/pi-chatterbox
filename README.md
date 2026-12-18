@@ -109,7 +109,10 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   channel it was asked on, and to the other one's first room or channel. A
   voice reply is a voice bubble on Discord and an MP3 the Apron client plays.
   On Apron a reply quotes the message it answers, and one redelivered after
-  a crash never appears twice.
+  a crash never appears twice. A reaction you put on **its** message — a
+  thumbs-up, say — reaches the agent too, as a short note of who reacted, with
+  what, and to which of its messages; it answers as it would a brief message.
+  Reactions on anyone else's message are not for it.
 - The user allowlist is not a courtesy. The agent can run shell commands on the
   machine it lives on; whoever can message it can use the machine. Keep the
   list to yourself.
@@ -148,7 +151,7 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
 - **Best verified against fakes.** The whole live path is tested end to end,
   but against fake Discord/Apron/model/TTS servers. The Apron transport was
   also exercised live against apron-go/11 (sign-in, posts, an MP3 voice upload,
-  catch-up after a drop); a long-lived real Discord session and a real wallet
+  catch-up after a drop, a reaction on its own message); a long-lived real Discord session and a real wallet
   purchase remain the least-exercised paths.
 
 ## Going deeper

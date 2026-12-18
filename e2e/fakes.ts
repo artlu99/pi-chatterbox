@@ -339,6 +339,8 @@ export class FakeApron {
 	readonly server: Server;
 	readonly port!: number;
 	readonly posts: Array<{ requestId?: string; roomId: string; replyTo?: string; body: { text?: string; embeds?: Array<{ kind: string; title?: string }> } }> = [];
+	/** The id the server gave each post, in the order of `posts`. */
+	readonly messageIds: string[] = [];
 	readonly uploads: Array<{ contentType: string; bytes: Buffer }> = [];
 	/** Every `typing` value the bot sent, in order. */
 	readonly typing: number[] = [];
@@ -380,6 +382,7 @@ export class FakeApron {
 					if (saved !== undefined) return reply({ message_id: saved }); // a save or a delete of a message the bot already made
 					const id = String(++this.counter);
 					this.posts.push({ requestId: frame.id, roomId: roomId ?? APRON_ROOM, replyTo: quoted?.message_id, body });
+				this.messageIds.push(id);
 					const uploads = (body.embeds ?? []).filter((e) => e.kind === "upload");
 					reply({ message_id: id, embeds: uploads.map((e, i) => ({ embed_id: `${id}-${i}`, kind: e.kind, write_url: `http://127.0.0.1:${this.port}/write/${id}-${i}` })) });
 				}
@@ -410,6 +413,12 @@ export class FakeApron {
 			JSON.stringify({ method: "message", params: { message_id: id, log_id: id, room_id: APRON_ROOM, from: { user_id: authorId, name: authorId }, body: { text } } }),
 		);
 		return id;
+	}
+
+	/** `authorId`'s complete set of emoji on `messageId`, as the server broadcasts it to the bot (§4.7). */
+	sendReaction(authorId: string, messageId: string, emojis: string[]): void {
+		const reactions = [{ from: { user_id: authorId, name: authorId }, emojis }];
+		this.socket?.send(JSON.stringify({ method: "reactions", params: { log_id: String(++this.counter), message_id: messageId, room_id: APRON_ROOM, reactions } }));
 	}
 
 	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

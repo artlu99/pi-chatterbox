@@ -315,6 +315,50 @@ test("e2e: what arrived on Apron while the agent was down is answered in one tur
 	}
 });
 
+test("e2e: a thumbs-up on the agent's own voice reply is a turn of its own — answered, quoting nothing; a stranger's, a removal and one on the owner's message are not", { timeout: 120_000 }, async () => {
+	const profile = "e2e-reaction";
+	rmProfile(profile);
+	const model = new FakeModelServer();
+	const apron = new FakeApron();
+	const tts = new FakeTts();
+	await Promise.all([model.start(), apron.start(), tts.start()]);
+	const bot = spawnBot({ profile, modelPort: model.port, discordPort: 0, apronPort: apron.port, ttsUrl: `http://127.0.0.1:${tts.port}`, extraEnv: { CHANNEL: "apron" } });
+	try {
+		await bot.waitUp();
+		await until(() => apron.signIns >= 1, "the sign-in");
+		const answers = ["I'm Juno.", "Glad it landed."];
+		model.chatReply = () => answers.shift()!;
+		const asked = apron.sendRoomMessage(OWNER_ID, "what is your name?");
+		await until(() => apron.posts.length === 1 && apron.uploads.length === 1, "the voice answer");
+		assert.equal(tts.spoken.at(-1), "I'm Juno.");
+		assert.deepEqual(apron.posts[0]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }] }, "the room carries audio only: its words are nowhere on the wire");
+
+		// The owner's thumbs-up on that reply: one turn, told with the words that were spoken, and answered without a quote.
+		apron.sendReaction(OWNER_ID, apron.messageIds[0]!, ["👍️"]);
+		await until(() => apron.posts.length === 2 && apron.uploads.length === 2, "the answer to the thumbs-up", 30_000, () => bot.output);
+		assert.equal(model.chatRequests.length, 2, "one turn for the thumbs-up");
+		assert.match(bot.output, /\[apron\/general\] 900000000000000002: \(900000000000000002 reacted 👍 to your message: "I'm Juno\."\)\n/);
+		assert.equal(tts.spoken.at(-1), "Glad it landed.");
+		assert.deepEqual(apron.posts[1]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }] });
+		assert.equal(apron.posts[1]!.replyTo, undefined, "a reaction is not a message: the reply quotes nothing");
+		assert.match(apron.posts[1]!.requestId ?? "", /^audio-a\d+$/);
+
+		// Nothing else is the agent's to answer.
+		apron.sendReaction(STRANGER_ID, apron.messageIds[0]!, ["👍️"]);
+		apron.sendReaction(OWNER_ID, apron.messageIds[0]!, []); // taken away
+		apron.sendReaction(OWNER_ID, asked, ["👍️"]); // on the owner's own message
+		await new Promise((resolve) => setTimeout(resolve, 1500));
+		assert.equal(model.chatRequests.length, 2, "a stranger's reaction, a removal and a reaction on anyone else's message are no turn");
+		assert.equal(apron.posts.length, 2);
+		const code = await bot.stop();
+		assert.equal(code, 0);
+	} finally {
+		await bot.stop().catch(() => {});
+		await Promise.all([model.close(), apron.close(), tts.close()]);
+		rmProfile(profile);
+	}
+});
+
 test("e2e: voice service down — a speakable reply arrives as text on every channel, and nothing hangs", { timeout: 120_000 }, async () => {
 	const profile = "e2e-voice-down";
 	rmProfile(profile);
