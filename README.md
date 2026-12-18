@@ -108,6 +108,8 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   lives in. With both channels **every reply goes to both** — back to the
   channel it was asked on, and to the other one's first room or channel. A
   voice reply is a voice bubble on Discord and an MP3 the Apron client plays.
+  On Apron a reply quotes the message it answers, and one redelivered after
+  a crash never appears twice.
 - The user allowlist is not a courtesy. The agent can run shell commands on the
   machine it lives on; whoever can message it can use the machine. Keep the
   list to yourself.

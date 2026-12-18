@@ -1,5 +1,5 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
-import type { Transport } from "./transport/types.js";
+import type { OutboundReply, Transport } from "./transport/types.js";
 import { deliverReply, voiceFor } from "./deliver.js";
 import type { PocketTts } from "./tts.js";
 
@@ -21,10 +21,20 @@ export interface DeliveryInput {
 	readonly detail?: unknown;
 }
 
-/** The chat a reply is owed to, out of the idempotency key; undefined when it names another transport. */
+/** The message a request id answers — its last part — for a channel that quotes what it replies to. */
+export function messageIdOf(requestId: string | undefined): string | undefined {
+	return requestId?.split(":").at(-1); // the last part: a chat id may itself contain a colon
+}
+
+/**
+ * The chat a reply is owed to, out of the idempotency key; undefined when it names another transport.
+ * A key is `transport:chatId:messageId`: the chat id may itself contain colons (Apron forbids only
+ * whitespace in one), the message id never does.
+ */
 export function chatIdOf(requestId: string | undefined, transportName: string): string | undefined {
 	if (!requestId) return undefined;
-	const [transport, chatId] = requestId.split(":");
+	const [transport, ...rest] = requestId.split(":");
+	const chatId = rest.slice(0, -1).join(":");
 	return transport === transportName && chatId ? chatId : undefined;
 }
 
@@ -132,18 +142,27 @@ export class Forwarder {
 							);
 						} else if (input.status === "done") {
 							const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
-							// Synthesized once for every channel, then each sends in parallel: Discord and Apron encode the same WAV their own way at the same time.
-							const audio = this.opts.tts && this.opts.transports.some((t) => t.sendVoice) ? await voiceFor(this.opts.tts, text) : null;
-							await this.everywhere(origin, chatId, (transport, chat) => deliverReply(transport, chat, text, audio));
+							// One reply for every channel: synthesized once, then each channel settles it in parallel (src/deliver.ts).
+							const reply: OutboundReply = {
+								text,
+								audio: this.opts.tts && this.opts.transports.some((t) => t.voice) ? await voiceFor(this.opts.tts, text) : null,
+								key: `a${input.answerId ?? input.id}`, // names the reply across redeliveries: a channel that dedupes posts it once
+								replyTo: messageIdOf(input.requestId),
+							};
+							// Only the channel the message came from can quote it; a mirror carries the reply alone.
+							await this.everywhere(origin, chatId, (transport, chat) =>
+								deliverReply(transport, chat, transport === origin ? reply : { ...reply, replyTo: undefined }),
+							);
 						} else {
 							// The chat gets plain words: a string detail is the provider's own message and
 							// rides along; an object detail is raw provider JSON — logged, not bubbled.
-							if (typeof input.detail === "string" && input.detail) {
-								await this.everywhere(origin, chatId, (transport, chat) => transport.send(chat, `run ended without an answer: ${input.reason} (${input.detail})`));
-							} else {
-								if (input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
-								await this.everywhere(origin, chatId, (transport, chat) => transport.send(chat, `run ended without an answer: ${input.reason}`));
-							}
+							const plain = typeof input.detail === "string" && input.detail;
+							if (!plain && input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
+							const notice = `run ended without an answer: ${input.reason}${plain ? ` (${input.detail})` : ""}`;
+							const quoted = messageIdOf(input.requestId);
+							await this.everywhere(origin, chatId, (transport, chat) =>
+								transport.send(chat, notice, { key: `u${input.id}`, replyTo: transport === origin ? quoted : undefined }),
+							);
 						}
 					} catch (error) {
 						const why = error instanceof Error ? error.message : String(error);

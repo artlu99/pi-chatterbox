@@ -199,7 +199,7 @@ function harness(extra: { client?: FakeClient; typingIntervalMs?: number; token?
 			received.push(msg);
 			const text = await answer();
 			transport.endTyping?.(msg.chatId); // as index.ts's handler does when the turn ends
-			if (extra.viaVoice) await transport.sendVoice(msg.chatId, { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" }); // as deliverReply does on Discord
+			if (extra.viaVoice) await transport.deliver(msg.chatId, { text, audio: { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" } }); // as the delivery sweep does on Discord
 			else await transport.send(msg.chatId, text);
 		});
 	return { client, received, transport, start, replyWith: (fn: () => Promise<string> | string) => void (answer = fn) };
@@ -310,7 +310,7 @@ function wavBytes(seconds: number): Uint8Array {
 	return new Uint8Array(Buffer.concat([header, Buffer.alloc(dataBytes)]));
 }
 
-test("transport: sendVoice sends the voice bubble with duration and waveform metadata", async () => {
+test("transport: a reply with audio is delivered as the voice bubble, with duration and waveform metadata — and no text beside it", async () => {
 	// A fake ffmpeg that consumes the WAV and produces an OGG-looking byte or two.
 	const bin = mkdtempSync(join("/tmp/opencode", "ffmpeg-fake-"));
 	writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\ncat > /dev/null\nprintf OGGDATA\n", { mode: 0o755 });
@@ -320,8 +320,9 @@ test("transport: sendVoice sends the voice bubble with duration and waveform met
 		const client = new FakeClient();
 		const h = harness({ client });
 		await h.start();
-		await h.transport.sendVoice("dm-1", { data: wavBytes(2), mimeType: "audio/wav", name: "reply.wav" });
+		await h.transport.deliver("dm-1", { text: "the answer", audio: { data: wavBytes(2), mimeType: "audio/wav", name: "reply.wav" } });
 		assert.equal(client.sendPayloads.length, 1);
+		assert.deepEqual(client.sent.filter((m) => m.content), [], "never both: the bubble is the reply");
 		const { options } = client.sendPayloads[0]!;
 		assert.deepEqual(options.flags, [MessageFlags.IsVoiceMessage]);
 		const file = (options.files as Array<Record<string, unknown>>)[0]!;
@@ -477,8 +478,9 @@ test("transport: without a working conversion the voice reply goes out as the WA
 		const client = new FakeClient();
 		const h = harness({ client });
 		await h.start();
-		await h.transport.sendVoice("dm-1", { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" });
+		await h.transport.deliver("dm-1", { text: "the answer", audio: { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" } });
 		assert.equal(client.sendPayloads.length, 1);
+		assert.deepEqual(client.sent.filter((m) => m.content), [], "the attachment is the reply; no text beside it");
 		assert.equal(client.sendPayloads[0]!.options.flags, undefined, "no voice-message flag");
 		assert.deepEqual(
 			(client.sendPayloads[0]!.options.files as Array<{ name: string }>).map((f) => f.name),
@@ -492,17 +494,19 @@ test("transport: without a working conversion the voice reply goes out as the WA
 	}
 });
 
-test("transport: a voice message Discord refuses still goes out as a regular attachment; only a refused attachment is left to the text fallback", async () => {
+test("transport: a voice message Discord refuses still goes out as a regular attachment; one refused too is answered with the text; a channel that refuses that rejects", async () => {
 	const undo = fakeFfmpeg("cat > /dev/null\nprintf OGGDATA"); // the conversion works; the send is what fails
 	/** Refuses voice messages (Send Voice Messages is its own permission), and on request any attachment. */
 	class RefusingClient extends FakeClient {
 		refuseAttachments = false;
+		refuseText = false;
 		channel(id: string) {
 			const base = super.channel(id);
 			return {
 				...base,
 				send: async (options: { content?: string; flags?: unknown[]; files?: unknown }) => {
 					if (options.files && this.refuseAttachments) throw new Error("Missing Permissions");
+					if (!options.files && !options.flags?.length && this.refuseText) throw new Error("Missing Permissions");
 					if (options.flags?.length) throw new Error("50013: Missing Permissions");
 					await base.send(options);
 				},
@@ -514,7 +518,7 @@ test("transport: a voice message Discord refuses still goes out as a regular att
 		const h = harness({ client });
 		await h.start();
 		const wav = { data: wavBytes(1), mimeType: "audio/wav", name: "reply.wav" };
-		await h.transport.sendVoice("dm-1", wav);
+		await h.transport.deliver("dm-1", { text: "the answer", audio: wav });
 		assert.equal(client.sendPayloads.length, 1, "the refused voice message is not what was posted");
 		assert.equal(client.sendPayloads[0]!.options.flags, undefined);
 		assert.deepEqual(
@@ -522,8 +526,16 @@ test("transport: a voice message Discord refuses still goes out as a regular att
 			["reply.wav"],
 			"the WAV went out as a regular attachment instead",
 		);
+		assert.deepEqual(client.sent.filter((m) => m.content), [], "and no text beside it");
 		client.refuseAttachments = true;
-		await assert.rejects(h.transport.sendVoice("dm-1", wav), /Missing Permissions/); // deliverReply answers this with the text
+		await h.transport.deliver("dm-1", { text: "the answer", audio: wav });
+		assert.deepEqual(
+			client.sent.map((p) => p.content).filter(Boolean),
+			["the answer"],
+			"nothing left but the text: that is the reply now",
+		);
+		client.refuseText = true;
+		await assert.rejects(h.transport.deliver("dm-1", { text: "the answer", audio: wav }), /Missing Permissions/); // the channel itself is broken: the delivery sweep retries
 		await h.transport.stop();
 	} finally {
 		undo();

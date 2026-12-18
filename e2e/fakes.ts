@@ -338,7 +338,7 @@ export const APRON_ROOM = "general";
 export class FakeApron {
 	readonly server: Server;
 	readonly port!: number;
-	readonly posts: Array<{ roomId: string; body: { text?: string; embeds?: Array<{ kind: string; title?: string }> } }> = [];
+	readonly posts: Array<{ requestId?: string; roomId: string; replyTo?: string; body: { text?: string; embeds?: Array<{ kind: string; title?: string }> } }> = [];
 	readonly uploads: Array<{ contentType: string; bytes: Buffer }> = [];
 	/** Every `typing` value the bot sent, in order. */
 	readonly typing: number[] = [];
@@ -361,7 +361,7 @@ export class FakeApron {
 				const frame = JSON.parse(String(data)) as {
 					id?: string;
 					method?: string;
-					params?: { room_id?: string; after?: string; body?: { text?: string; embeds?: Array<{ kind: string }> }; typing?: number };
+					params?: { room_id?: string; after?: string; message_id?: string; reply_to?: { message_id: string }; body?: { text?: string; embeds?: Array<{ kind: string }> }; typing?: number };
 				};
 				const reply = (result: unknown) => ws.send(JSON.stringify({ id: frame.id, result }));
 				if (frame.method === "auth") {
@@ -376,9 +376,10 @@ export class FakeApron {
 				}
 				else if (frame.method === "activity") this.typing.push(frame.params!.typing!);
 				else if (frame.method === "message") {
-					const { room_id: roomId, body = {} } = frame.params ?? {};
+					const { room_id: roomId, body = {}, message_id: saved, reply_to: quoted } = frame.params ?? {};
+					if (saved !== undefined) return reply({ message_id: saved }); // a save or a delete of a message the bot already made
 					const id = String(++this.counter);
-					this.posts.push({ roomId: roomId ?? APRON_ROOM, body });
+					this.posts.push({ requestId: frame.id, roomId: roomId ?? APRON_ROOM, replyTo: quoted?.message_id, body });
 					const uploads = (body.embeds ?? []).filter((e) => e.kind === "upload");
 					reply({ message_id: id, embeds: uploads.map((e, i) => ({ embed_id: `${id}-${i}`, kind: e.kind, write_url: `http://127.0.0.1:${this.port}/write/${id}-${i}` })) });
 				}
@@ -402,12 +403,13 @@ export class FakeApron {
 		return new Promise((resolve) => this.server.close(() => resolve()));
 	}
 
-	/** A message from `authorId` in the room, as the server broadcasts it to the bot. */
-	sendRoomMessage(authorId: string, text: string): void {
+	/** A message from `authorId` in the room, as the server broadcasts it to the bot. Returns its id. */
+	sendRoomMessage(authorId: string, text: string): string {
 		const id = String(++this.counter);
 		this.socket?.send(
 			JSON.stringify({ method: "message", params: { message_id: id, log_id: id, room_id: APRON_ROOM, from: { user_id: authorId, name: authorId }, body: { text } } }),
 		);
+		return id;
 	}
 
 	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

@@ -212,14 +212,19 @@ test("e2e: two channels at once — a reply goes to Discord and Apron; a voice r
 		discord.sendDm(OWNER_ID, longMessage("Answer on both"));
 		await until(() => discord.textMessages.length === 1 && apron.posts.length === 1, "the reply on both channels");
 		assert.equal(discord.textMessages[0]!.content, bothReply);
-		assert.deepEqual(apron.posts[0], { roomId: APRON_ROOM, body: { text: bothReply, format: "markdown" } });
+		const [mirrored] = apron.posts;
+		assert.equal(mirrored!.roomId, APRON_ROOM);
+		assert.equal(mirrored!.replyTo, undefined, "a mirror carries the reply alone: it cannot quote another channel's message");
+		assert.match(mirrored!.requestId ?? "", /^a\d+$/, "the reply's key names it on the channel, so a redelivery would post once");
+		assert.deepEqual(mirrored!.body, { text: bothReply, format: "markdown" });
 
 		// Asked on Apron, answered there. This Discord runs in DM mode, so it has no channel to mirror to.
 		const apronReply = "Asked on Apron: https://example.com/apron";
 		model.chatReply = () => apronReply;
-		apron.sendRoomMessage(OWNER_ID, longMessage("Answer on Apron"));
+		const asked = apron.sendRoomMessage(OWNER_ID, longMessage("Answer on Apron"));
 		await until(() => apron.posts.length === 2, "the reply on Apron");
 		assert.equal(apron.posts[1]!.body.text, apronReply);
+		assert.equal(apron.posts[1]!.replyTo, asked, "asked on Apron: the reply quotes that message");
 		assert.equal(discord.textMessages.length, 1, "nothing mirrored to a channel-less Discord");
 
 		// Spoken prose asked on Discord: one synthesis, Discord's OGG/Opus bubble and Apron's MP3 upload at the same time.
@@ -230,7 +235,8 @@ test("e2e: two channels at once — a reply goes to Discord and Apron; a voice r
 		assert.equal(discord.voiceMessages[0]!.bytes.subarray(0, 4).toString(), "OggS");
 		assert.equal(apron.uploads[0]!.contentType, "audio/mpeg");
 		assert.ok(apron.uploads[0]!.bytes.subarray(0, 3).toString("latin1") === "ID3" || apron.uploads[0]!.bytes[0] === 0xff, "a real MP3 from ffmpeg");
-		assert.deepEqual(apron.posts[2], { roomId: APRON_ROOM, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } }); // the audio, and no transcript beside it
+		assert.deepEqual(apron.posts[2], { requestId: apron.posts[2]!.requestId, roomId: APRON_ROOM, replyTo: undefined, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } }); // the audio, and no transcript beside it
+		assert.match(apron.posts[2]!.requestId ?? "", /^audio-a\d+$/, "the same reply's key, as its audio");
 		assert.deepEqual(tts.spoken, [spoken], "synthesized once for both");
 		assert.equal(discord.textMessages.length, 1, "no text duplicate on Discord either");
 		assert.deepEqual(apron.typing.filter((t) => t !== 0), [8], "typed while the Apron turn ran, and only then");
@@ -285,7 +291,7 @@ test("e2e: what arrived on Apron while the agent was down is answered in one tur
 				JSON.stringify(model.chatRequests[0]!.messages),
 				/\(3 messages sent while you were away, oldest first\)[\s\S]*missed number 1[\s\S]*missed number 2[\s\S]*missed number 3/,
 			);
-			assert.deepEqual(apron.posts[0], { roomId: APRON_ROOM, body: { text: "CAUGHT-UP", format: "markdown" } });
+			assert.deepEqual(apron.posts[0], { requestId: apron.posts[0]!.requestId, roomId: APRON_ROOM, replyTo: undefined, body: { text: "CAUGHT-UP", format: "markdown" } }); // a folded turn quotes nothing
 			assert.equal(JSON.parse(readFileSync(cursor, "utf8")).position, String(base + 10));
 			assert.equal(await bot2.stop(), 0);
 		} finally {

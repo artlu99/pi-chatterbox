@@ -71,40 +71,121 @@ class FakeSocket implements ApronSocket {
 	}
 }
 
-/** Enough of apron-go for the transport: every connection is one FakeSocket, greeted like the real server. */
-function fakeApron(options: { denied?: boolean; history?: ApronMessage[]; latestLogId?: number; historyLogId?: number; refuseUpload?: boolean; ping?: number } = {}) {
+/** A message the fake server made, as its state moves on — the real one answers a repeat of a post from this. */
+interface FakePost {
+	messageId: string;
+	room_id: string;
+	text?: string;
+	/** An upload embed, while it is still waiting to be written. */
+	writeUrl?: string;
+	/** The write landed: the embed is part of the message for good. */
+	written?: boolean;
+	deleted?: boolean;
+}
+
+/**
+ * Enough of apron-go for the transport: every connection is one FakeSocket, greeted like the real
+ * server. Its posts behave as the real server's did on 2026-12-17: a request id is remembered with
+ * its params — a repeat of the same request is answered with the message it already made (the same
+ * write URL while an upload is pending, no `embeds` once the message is settled), and the same id
+ * with other params is refused.
+ */
+function fakeApron(
+	options: { denied?: boolean; history?: ApronMessage[]; latestLogId?: number; historyLogId?: number; refuseUpload?: boolean; noEdit?: boolean; noUploads?: boolean; expireUpload?: boolean; ping?: number } = {},
+) {
 	const sockets: FakeSocket[] = [];
 	const uploads: Array<{ url: string; contentType: string | undefined; bytes: string }> = [];
+	const made = new Map<string, FakePost>(); // by message id
+	const handled = new Map<string, { fingerprint: string; messageId: string }>(); // by request id
 	let ids = 0;
+	/** What `history` shows for a message: its current state. */
+	const snapshot = (post: FakePost): ApronMessage => ({
+		message_id: post.messageId,
+		log_id: post.messageId,
+		room_id: post.room_id,
+		from: { user_id: ME, name: "Juno" },
+		body: { ...(post.text !== undefined ? { text: post.text } : {}), ...(post.written ? { embeds: [{ url: `http://apron.fake/files/${post.messageId}` }] } : {}) },
+		...(post.deleted ? { deleted: true } : {}),
+	});
 	const socket = (): FakeSocket => {
 		const s = new FakeSocket();
 		sockets.push(s);
-		setTimeout(() => s.receive({ method: "server", params: { apron: 11, auth: ["token"], title: "Fake", ping: options.ping } }), 0); // the greeting arrives after the transport listens
+		const capabilities = ["activity", "history", "rooms", ...(options.noUploads ? [] : ["embed:upload"])];
+		setTimeout(() => s.receive({ method: "server", params: { apron: 11, auth: ["token"], capabilities, title: "Fake", ping: options.ping } }), 0); // the greeting arrives after the transport listens
 		s.outgoing = (data) => {
 			const frame = JSON.parse(data) as { id: string; method: string; params?: Record<string, unknown> };
 			const reply = (result: unknown) => s.receive({ id: frame.id, result });
+			const params = frame.params ?? {};
 			if (frame.method === "auth") {
 				if (options.denied) s.receive({ id: frame.id, error: { code: -32001, message: "Session expired; sign in again" } });
 				else reply({ you: { user_id: ME, name: "Juno" } });
 			} else if (frame.method === "room_join") reply({});
 			else if (frame.method === "history") {
-				const after = Number(frame.params?.after ?? 0);
+				if (params.room_id !== undefined && params.after === undefined) {
+					// A read of a room's newest records, as the transport does to learn a message's state.
+					return reply({ messages: [...made.values()].filter((p) => p.room_id === params.room_id).map(snapshot), more: false });
+				}
+				const after = Number(params.after ?? 0);
 				const messages = (options.history ?? []).filter((m) => Number(m.log_id) >= after); // `after` is inclusive, as on the real server
 				const newest = Math.max(options.latestLogId ?? 0, ...messages.map((m) => Number(m.log_id))); // the log's own newest position, whatever was asked for
 				reply({ messages, last_log_id: messages.at(-1)?.log_id, latest_log_id: String(newest), history_log_id: String(options.historyLogId ?? 0), more: false });
 			} else if (frame.method === "message") {
-				const body = frame.params?.body as { embeds?: unknown[] } | undefined;
-				reply({ message_id: "500", embeds: (body?.embeds ?? []).map(() => ({ kind: "upload", write_url: `http://apron.fake/write/${++ids}` })) });
+				if (params.message_id !== undefined) {
+					// A save or a delete of a message the transport already made.
+					const post = made.get(String(params.message_id))!;
+					if (!params.deleted && options.noEdit) return s.receive({ id: frame.id, error: { code: -32601, message: "Unsupported method" } });
+					if (params.deleted) post.deleted = true;
+					else Object.assign(post, { text: (params.body as { text?: string } | undefined)?.text, writeUrl: undefined, written: false });
+					return reply({ message_id: params.message_id });
+				}
+				const fingerprint = JSON.stringify(params);
+				const earlier = handled.get(frame.id);
+				if (earlier) {
+					if (earlier.fingerprint !== fingerprint) {
+						return s.receive({ id: frame.id, error: { code: -32602, message: `Request id "${frame.id}" was already used for another operation` } });
+					}
+					const post = made.get(earlier.messageId)!;
+					const pending = post.writeUrl && !post.written && post.text === undefined && !post.deleted;
+					return reply({ message_id: post.messageId, ...(pending ? { embeds: [{ kind: "upload", write_url: post.writeUrl }] } : {}) });
+				}
+				const body = params.body as { text?: string; embeds?: Array<{ kind: string }> } | undefined;
+				const post: FakePost = { messageId: String(500 + ++ids), room_id: String(params.room_id), text: body?.text };
+				if (body?.embeds?.[0]?.kind === "upload") post.writeUrl = `http://apron.fake/write/${ids}`;
+				made.set(post.messageId, post);
+				handled.set(frame.id, { fingerprint, messageId: post.messageId });
+				reply({ message_id: post.messageId, ...(post.writeUrl ? { embeds: [{ embed_id: `embed_${ids}`, kind: "upload", write_url: post.writeUrl }] } : {}) });
 			}
 		};
 		return s;
 	};
 	const fetcher: typeof fetch = async (input, init) => {
+		const post = [...made.values()].find((p) => p.writeUrl === String(input))!;
 		uploads.push({ url: String(input), contentType: new Headers(init?.headers).get("content-type") ?? undefined, bytes: new TextDecoder().decode(init?.body as Uint8Array) });
-		return options.refuseUpload ? new Response("past its limit", { status: 413 }) : new Response(JSON.stringify({ url: `http://apron.fake/files/${ids}` }), { status: 201 });
+		if (options.refuseUpload) return new Response("past its limit", { status: 413 });
+		if (options.expireUpload && !post.written) {
+			post.writeUrl = undefined; // the server gave the write up: the message stays, empty
+			throw new Error("connection lost");
+		}
+		post.written = true;
+		return new Response(JSON.stringify({ url: `http://apron.fake/files/${post.messageId}` }), { status: 201 });
 	};
-	return { sockets, uploads, socket, fetcher };
+	return { sockets, uploads, made, socket, fetcher };
 }
+
+/** A fake ffmpeg on the PATH for one test: `script` is its body. Returns what removes it. */
+function fakeFfmpeg(script: string): () => void {
+	const bin = mkdtempSync(join("/tmp/opencode", "ffmpeg-fake-"));
+	writeFileSync(join(bin, "ffmpeg"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	return () => {
+		process.env.PATH = savedPath;
+		rmSync(bin, { recursive: true, force: true });
+	};
+}
+
+/** Any WAV: the fake ffmpeg below does not read it. */
+const wav = () => ({ data: new Uint8Array([82, 73, 70, 70]), mimeType: "audio/wav", name: "reply.wav" });
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -217,30 +298,176 @@ test("transport: typing shows while the agent works, and ends with the turn", as
 	await h.transport.stop();
 });
 
-test("transport: a voice reply is an upload embed, then the audio by PUT as audio/mpeg; a refused upload takes its empty post down", async () => {
-	// A fake ffmpeg that "encodes" to a marker.
-	const bin = mkdtempSync(join("/tmp/opencode", "ffmpeg-fake-"));
-	writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\ncat > /dev/null\nprintf MP3DATA\n", { mode: 0o755 });
-	const savedPath = process.env.PATH;
-	process.env.PATH = `${bin}:${savedPath}`;
+test("transport: a reply with audio is one message — an upload embed, then the audio by PUT as audio/mpeg — under a request id made from the reply's key", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
 	try {
-		const wav = { data: new Uint8Array([82, 73, 70, 70]), mimeType: "audio/wav", name: "reply.wav" };
 		const h = harness();
 		await h.start();
-		await h.transport.sendVoice("general", wav);
-		assert.deepEqual(h.server.sockets[0]!.requests("message")[0]!.params, { room_id: "general", body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } });
+		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487", replyTo: "1797550178580" });
+		const posts = h.server.sockets[0]!.requests("message");
+		assert.equal(posts.length, 1, "one message: the audio, and no transcript beside it");
+		assert.equal(posts[0]!.id, "audio-a487");
+		assert.deepEqual(posts[0]!.params, { room_id: "general", reply_to: { message_id: "1797550178580" }, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } });
 		assert.deepEqual(h.server.uploads, [{ url: "http://apron.fake/write/1", contentType: "audio/mpeg", bytes: "MP3DATA" }]);
 		await h.transport.stop();
-
-		const refused = harness({ server: fakeApron({ refuseUpload: true }) });
-		await refused.start();
-		await assert.rejects(refused.transport.sendVoice("general", wav), /Apron refused the audio upload: HTTP 413 past its limit/);
-		assert.deepEqual(refused.server.sockets[0]!.requests("message").at(-1)!.params, { message_id: "500", room_id: "general", deleted: true });
-		await refused.transport.stop();
 	} finally {
-		process.env.PATH = savedPath;
-		rmSync(bin, { recursive: true, force: true });
+		undo();
 	}
+});
+
+test("transport: a redelivered reply posts once — the server answers a repeat from the message it already made", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const reply = { text: "the answer", audio: wav(), key: "a487" };
+		// Settled on the first attempt: the repeat has nothing to upload and nothing to save.
+		const h = harness();
+		await h.start();
+		await h.transport.deliver("general", reply);
+		await h.transport.deliver("general", reply);
+		assert.equal(h.server.uploads.length, 1);
+		assert.equal(h.server.sockets[0]!.requests("message").length, 2, "the repeat was sent and answered; no message was posted again");
+		assert.equal(h.server.made.size, 1);
+		await h.transport.stop();
+
+		// The first attempt died before the write: the repeat gets the same write URL and finishes the job.
+		const died = fakeApron();
+		let firstAttempt = true;
+		const dyingFetcher: typeof fetch = async (input, init) => {
+			if (firstAttempt) {
+				firstAttempt = false;
+				throw new Error("connection lost");
+			}
+			return died.fetcher(input, init);
+		};
+		const h2 = harness({ server: { ...died, fetcher: dyingFetcher } });
+		await h2.start();
+		await assert.rejects(h2.transport.deliver("general", reply), /connection lost/);
+		await h2.transport.deliver("general", reply);
+		assert.equal(died.uploads.length, 1, "one upload, on the second try");
+		assert.equal(died.made.size, 1, "and still one message");
+		await h2.transport.stop();
+
+		// The first attempt's upload never landed (its write URL expired): the repeat finds the message empty and settles it with the text.
+		const expired = fakeApron({ expireUpload: true });
+		const h3 = harness({ server: expired });
+		await h3.start();
+		await assert.rejects(h3.transport.deliver("general", reply), /connection lost/);
+		await h3.transport.deliver("general", reply);
+		assert.deepEqual(
+			h3.server.sockets[0]!.requests("message").map((r) => [r.id, r.params?.message_id, (r.params?.body as { text?: string } | undefined)?.text]),
+			[
+				["audio-a487", undefined, undefined],
+				["audio-a487", undefined, undefined],
+				["text-a487", "501", "the answer"],
+			],
+			"no third post: the empty message became the text",
+		);
+		assert.equal(expired.uploads.length, 1);
+		assert.equal(expired.made.size, 1);
+		await h3.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("transport: a refused upload keeps the reply as text, saved onto the same message", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const h = harness({ server: fakeApron({ refuseUpload: true }) });
+		await h.start();
+		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487", replyTo: "1797550178580" });
+		const requests = h.server.sockets[0]!.requests("message");
+		assert.equal(requests.length, 2, "the post, then one save: no second message, no tombstone");
+		assert.deepEqual(requests[1]!.params, { message_id: "501", room_id: "general", reply_to: { message_id: "1797550178580" }, body: { text: "the answer", format: "markdown" } });
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("transport: a server that cannot edit gets the text as its own message first, and only then is the empty post removed", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const h = harness({ server: fakeApron({ refuseUpload: true, noEdit: true }) });
+		await h.start();
+		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487" });
+		// Never the other way round: a crash between the two must leave a stray empty message, not a lost reply.
+		assert.deepEqual(h.server.sockets[0]!.requests("message").map((r) => r.id), ["audio-a487", "text-a487", "a487", "drop-a487"]);
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("transport: a write whose answer was lost is not paid for with a second shape — the room is asked first", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const reply = { text: "the answer", audio: wav(), key: "a487" };
+		const lost = fakeApron();
+		// The server keeps the audio, and its answer never arrives.
+		const losingFetcher: typeof fetch = async (input, init) => {
+			await lost.fetcher(input, init);
+			throw new Error("connection lost");
+		};
+		const h = harness({ server: { ...lost, fetcher: losingFetcher } });
+		await h.start();
+		await h.transport.deliver("general", reply);
+		assert.equal(lost.uploads.length, 1);
+		assert.equal(lost.sockets[0]!.requests("message").length, 1, "the post alone: no text was sent beside the audio");
+		assert.equal(lost.sockets[0]!.requests("history").length, 1, "it asked the room instead");
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("transport: a redelivered reply whose empty post was removed on purpose is left alone", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const reply = { text: "the answer", audio: wav(), key: "a487" };
+		const h = harness({ server: fakeApron({ refuseUpload: true, noEdit: true }) });
+		await h.start();
+		await h.transport.deliver("general", reply); // the text went out, then the empty post was removed
+		await h.transport.deliver("general", reply); // as after a crash before the cursor moved
+		assert.deepEqual(
+			h.server.sockets[0]!.requests("message").map((r) => r.id),
+			["audio-a487", "text-a487", "a487", "drop-a487", "audio-a487"],
+			"the repeat was answered and posted nothing, saved nothing",
+		);
+		assert.equal([...h.server.made.values()].filter((p) => p.text !== undefined).length, 1, "the text exists once");
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("transport: a server without `embed:upload` is offered no uploads, and a voice reply goes out as text", async () => {
+	const h = harness({ server: fakeApron({ noUploads: true }) });
+	await h.start();
+	assert.equal(h.transport.voice, false);
+	await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487" });
+	assert.deepEqual(h.server.sockets[0]!.requests("message")[0]!.params, { room_id: "general", body: { text: "the answer", format: "markdown" } });
+	assert.equal(h.server.uploads.length, 0);
+	await h.transport.stop();
+});
+
+test("transport: a reply quotes the one message of this channel it answers — never a folded batch, and nothing when it answers none", async () => {
+	const h = harness();
+	await h.start();
+	await h.transport.send("general", "one", { key: "a1", replyTo: "1797550178580" });
+	await h.transport.send("general", "two", { key: "a2", replyTo: "101..103" });
+	await h.transport.send("general", "three");
+	const sends = h.server.sockets[0]!.requests("message");
+	assert.deepEqual(
+		sends.slice(0, 2).map((r) => [r.id, r.params?.reply_to]),
+		[
+			["a1", { message_id: "1797550178580" }],
+			["a2", undefined],
+		],
+	);
+	assert.equal(sends[2]!.params?.reply_to, undefined);
+	assert.match(sends[2]!.id ?? "", /^[0-9a-f-]{36}$/, "no key: a random id, one per operation");
+	await h.transport.stop();
 });
 
 test("transport: a refused token fails the start in plain words, and there is no reconnect", async () => {

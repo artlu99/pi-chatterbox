@@ -1,10 +1,46 @@
 /**
  * The seam between the durable agent core and any chat platform.
  *
- * A Transport is deliberately dumb: it moves text in and out. All state,
+ * A Transport is deliberately dumb: it moves messages in and out. All state,
  * history, retries and resume live in the durable harness (SQLite), so a
  * transport can die and come back without losing anything.
+ *
+ * THE MULTI-CHANNEL CONTRACT
+ *
+ * One process may serve several channels over one profile. The core treats them
+ * alike and never asks for a channel by name; whatever is channel-specific is
+ * expressed here, as an optional member. A member that is present is a capability.
+ *
+ *                        Discord        Apron            CLI
+ * carries text           send()         send()           send()
+ * carries a voice reply  voice → true   voice → true     voice → false
+ * where other channels'  mirrorChatId   mirrorChatId     —
+ *   replies are posted
+ * shows a working        endTyping()    endTyping()      —
+ *   indicator
+ * replays what arrived   —              missed(),       —
+ *   while the agent was                  position on
+ *   down                                 every message
+ * quotes the message     —              replyTo on       —
+ *   answered                             every reply
+ * posts a redelivered    — (cannot)      key on every     —
+ *   reply once                           reply
+ * holds a live,          —              — (liveReply is declared, nobody implements it yet)
+ *   replaceable message
+ *
+ * What the core owes a channel: every reply carries a `key` that stays the same
+ * across redeliveries and a `replyTo` when it answers one message of that
+ * channel; typing is ended once per turn on the message's own channel; a
+ * message is handed over exactly once per process, live or by replay.
+ *
+ * What a channel owes the core: `deliver` settles a reply in whatever shape the
+ * channel can — never nothing, unless the channel itself is broken — and
+ * `send`/`deliver` reject when a message did not go out. The model is never told
+ * which channel a message came from (owner decision, 2026-12-17): it holds one
+ * conversation, wherever it is held.
  */
+
+/** A message on its way in. */
 export interface InboundMessage {
 	/** Stable chat identifier within the transport (e.g. Telegram chat id). */
 	chatId: string;
@@ -21,6 +57,41 @@ export interface InboundMessage {
 	position?: string;
 }
 
+/**
+ * A reply on its way out, as far as the core knows it. The channel decides the shape it takes.
+ */
+export interface OutboundReply {
+	text: string;
+	/** The reply's voice, synthesized once for every channel. `null` or absent: the reply is text. */
+	audio?: VoiceAudio | null;
+	/**
+	 * Names this reply across attempts: a reply redelivered after a crash carries the same key. A
+	 * channel that deduplicates posts (Apron, by request id) then posts it once; the others ignore it.
+	 */
+	key?: string;
+	/**
+	 * This channel's id of the message being answered, when the reply answers exactly one. A channel
+	 * that can quote does (Apron); a reply to several messages at once, or one mirrored from another
+	 * channel, carries none. A quote that the channel cannot place must never cost the reply.
+	 */
+	replyTo?: string;
+}
+
+/**
+ * A message that is shown while it is still being written, and settles into the reply — a thinking
+ * trace that the finished voice message replaces. Declared so the core can be written against it;
+ * no transport implements it yet (the thinking-trace work on Apron is its first user), so its shape
+ * is provisional until that has been tried against a server.
+ */
+export interface LiveReply {
+	/** Show more text at the end of what is already shown. */
+	write(text: string): Promise<void>;
+	/** Settle it: from here on the message is the reply, in whatever shape the channel gives it. */
+	finish(reply: OutboundReply): Promise<void>;
+	/** The turn ended some other way (it failed, its answer went elsewhere): leave nothing behind. */
+	abandon(): Promise<void>;
+}
+
 export interface Transport {
 	/** "cli" | "discord" | "apron" — prefixes the durable requestId. */
 	readonly name: string;
@@ -34,16 +105,25 @@ export interface Transport {
 	 * agent, and every reply goes to each of them. Unset: only this transport's own messages are answered here.
 	 */
 	readonly mirrorChatId?: string;
+	/** Whether the channel can carry a voice reply at all. False: every reply goes out as text, whatever audio it has. */
+	readonly voice: boolean;
 	/** Connect and start delivering inbound messages to the handler. `onEnd` fires when the transport's input ends for good. */
 	start(onMessage: (msg: InboundMessage) => Promise<void>, onEnd?: () => void): Promise<void>;
-	/** Push a message into a chat. Long answers may be called multiple times per run. */
-	send(chatId: string, text: string): Promise<void>;
-	stop(): Promise<void>;
 	/**
-	 * Attach a voice reply to a chat. Optional: channels without audio omit it, and callers
-	 * must cope with that (the text reply is the source of truth, never the audio).
+	 * Push one message into a chat — a notice, an error, a command's output. Long answers may be
+	 * called multiple times per run. `reply` is passed when the text is a reply, so a channel that
+	 * can quote or deduplicate can; it rejects when the message did not go out.
 	 */
-	sendVoice?(chatId: string, audio: VoiceAudio): Promise<void>;
+	send(chatId: string, text: string, reply?: Pick<OutboundReply, "key" | "replyTo">): Promise<void>;
+	/**
+	 * Settle a reply in this chat in whatever shape the channel can: its voice if there is audio and
+	 * the channel carries it, else its text — never nothing, unless the channel itself is broken,
+	 * in which case it rejects. The shape is the channel's to choose (Discord: a voice bubble, then
+	 * the audio as a regular attachment, then text; Apron: one message, the audio if the server takes
+	 * it and the text if not).
+	 */
+	deliver(chatId: string, reply: OutboundReply): Promise<void>;
+	stop(): Promise<void>;
 	/**
 	 * What arrived while the agent was not listening: the messages after `since` (the newest position
 	 * it took in), oldest first and each carrying its position, plus the position to resume from next
@@ -58,6 +138,11 @@ export interface Transport {
 	 * still a fallback that ends it, so a transport without this stays correct.
 	 */
 	endTyping?(chatId: string): void;
+	/**
+	 * A message that is shown now and settles into the reply later: for a channel that can hold a
+	 * live, replaceable message. Declared in the contract; no transport implements it yet.
+	 */
+	liveReply?(chatId: string, reply: Pick<OutboundReply, "key" | "replyTo">): Promise<LiveReply>;
 }
 
 /** An audio attachment for a voice reply. */

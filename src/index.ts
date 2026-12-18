@@ -97,7 +97,7 @@ async function main(): Promise<void> {
 	// would waste the service, and telling the model voice is on when nothing plays would
 	// make it promise sound that never arrives.
 	const tts = PocketTts.fromEnv();
-	const voiced = transports.filter((t) => t.sendVoice !== undefined);
+	const voiced = transports.filter((t) => t.voice);
 	const voiceOn = tts !== undefined && voiced.length > 0;
 	if (tts && voiced.length > 0) {
 		console.log(`voice replies: on → ${tts.url}${describeVoice(tts)}${transports.length > 1 ? ` (on ${voiced.map((t) => t.name).join(", ")})` : ""}`);

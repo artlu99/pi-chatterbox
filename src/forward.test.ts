@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chatIdOf, Forwarder, type DeliveryInput } from "./forward.js";
+import { chatIdOf, Forwarder, messageIdOf, type DeliveryInput } from "./forward.js";
 import type { PocketTts } from "./tts.js";
 import type { Transport, VoiceAudio } from "./transport/types.js";
 
@@ -25,12 +25,16 @@ function fakeTransport(options: { failSend?: boolean; name?: string; mirrorChatI
 		name: options.name ?? "discord",
 		context: "",
 		mirrorChatId: options.mirrorChatId,
+		voice: true,
 		send: async (chatId, text) => {
 			if (options.failSend) throw new Error("transport down");
 			sent.push({ kind: "text", chatId, text });
 		},
-		sendVoice: async (chatId, audio: VoiceAudio) => {
-			sent.push({ kind: "voice", chatId, name: audio.name });
+		deliver: async (chatId, reply) => {
+			if (options.failSend) throw new Error("transport down");
+			// A channel's own ladder, in short: its voice when there is audio, else the text.
+			if (reply.audio) sent.push({ kind: "voice", chatId, name: reply.audio.name });
+			else sent.push({ kind: "text", chatId, text: reply.text });
 		},
 		stop: async () => {},
 		start: async () => {},
@@ -45,6 +49,9 @@ const tts = { speak: async () => audio } as unknown as PocketTts;
 
 test("chatIdOf: reads the chat out of the idempotency key, refusing other transports", () => {
 	assert.equal(chatIdOf("discord:900000000000000010:42", "discord"), "900000000000000010");
+	assert.equal(chatIdOf("apron:general:1797550178580", "apron"), "general");
+	assert.equal(chatIdOf("apron:a:b:42", "apron"), "a:b", "a chat id may contain colons");
+	assert.equal(messageIdOf("apron:a:b:42"), "42", "and the message id is still the last part");
 	assert.equal(chatIdOf("cli:cli:7", "cli"), "cli");
 	assert.equal(chatIdOf("discord:123:42", "cli"), undefined);
 	assert.equal(chatIdOf(undefined, "discord"), undefined);
@@ -113,16 +120,11 @@ test("sweep: a permanently failing send is given up on after five sweeps, unbloc
 		// Submission 1's channel was deleted; submission 2's chat is fine.
 		let failing = true;
 		const delivered: Array<{ chatId: string; text: string }> = [];
-		const transport: Transport = {
-			name: "discord",
-			context: "",
-			start: async () => {},
-			stop: async () => {},
-			send: async (chatId, text) => {
-				if (failing) throw new Error("Unknown Channel");
-				delivered.push({ chatId, text });
-			},
+		const send: Transport["send"] = async (chatId, text) => {
+			if (failing) throw new Error("Unknown Channel");
+			delivered.push({ chatId, text });
 		};
+		const transport: Transport = { name: "discord", context: "", voice: false, start: async () => {}, stop: async () => {}, send, deliver: (chatId, reply) => send(chatId, reply.text) };
 		const inputs: DeliveryInput[] = [
 			{ id: 1, requestId: "discord:55:9", status: "done", answerId: 100 },
 			{ id: 2, requestId: "discord:55:10", status: "done", answerId: 101 },
@@ -380,11 +382,11 @@ test("sweep: the voice is synthesized once and sent on every channel in parallel
 	const bothStarted = Promise.withResolvers<void>();
 	let arrivals = 0;
 	for (const { transport } of [discord, apron]) {
-		const send = transport.sendVoice!;
-		transport.sendVoice = async (chatId, voice) => {
+		const settle = transport.deliver.bind(transport);
+		transport.deliver = async (chatId, reply) => {
 			if (++arrivals === 2) bothStarted.resolve();
 			await bothStarted.promise;
-			await send(chatId, voice);
+			await settle(chatId, reply);
 		};
 	}
 	let syntheses = 0;

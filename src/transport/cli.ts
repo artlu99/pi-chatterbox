@@ -1,10 +1,12 @@
 import * as readline from "node:readline";
-import type { InboundMessage, Transport } from "./types.js";
+import type { InboundMessage, OutboundReply, Transport } from "./types.js";
 
 /** Local terminal transport, for trying the agent without any chat platform. */
 export class CliTransport implements Transport {
 	readonly name = "cli";
 	readonly context = "Channel: a terminal on the owner's computer. Plain text only: no Markdown is rendered.";
+	/** A terminal has no voice: every reply is printed as text, whatever audio it has. */
+	readonly voice = false;
 	private rl: readline.Interface | null = null;
 	private onMessage: ((msg: InboundMessage) => Promise<void>) | null = null;
 	private closed = false;
@@ -34,6 +36,10 @@ export class CliTransport implements Transport {
 	async send(chatId: string, text: string): Promise<void> {
 		console.log(`assistant: ${text}`);
 	}
+
+		async deliver(chatId: string, reply: OutboundReply): Promise<void> {
+			await this.send(chatId, reply.text);
+		}
 
 	async stop(): Promise<void> {
 		this.closed = true;

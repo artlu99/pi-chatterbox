@@ -1,4 +1,4 @@
-import type { Transport, VoiceAudio } from "./transport/types.js";
+import type { OutboundReply, Transport, VoiceAudio } from "./transport/types.js";
 import { wavDuration } from "./audio.js";
 import type { PocketTts } from "./tts.js";
 
@@ -28,32 +28,28 @@ export async function voiceFor(tts: PocketTts | undefined, answer: string): Prom
 }
 
 /**
- * Deliver an answer on one channel. Voice-first when there is audio and the channel can carry it:
- * the voice message is the reply and the text goes out only as a fallback — when the voice send
- * throws. Never both, so a working voice path doesn't spam a duplicate transcript bubble. The
- * conversation journal is unaffected either way: pi-durable commits the answer's text before this
- * runs, and audio never enters it.
+ * Hand one reply to one channel. The channel settles its shape (`Transport.deliver`): its voice
+ * where there is audio and the channel carries it, else its text. If that throws while audio was in
+ * play, the text still goes out — a reply is never dropped for want of a voice path — and only a
+ * channel that cannot take the text either rejects. The conversation journal is unaffected either
+ * way: pi-durable commits the answer's text before this runs, and audio never enters it.
  */
-export async function deliverReply(transport: Transport, chatId: string, answer: string, audio: VoiceAudio | null): Promise<void> {
+export async function deliverReply(transport: Transport, chatId: string, reply: OutboundReply): Promise<void> {
 	// An answer with no text (a tool-only run) would otherwise deliver as nothing at all — typing
 	// stops, no bubble, no error. Name what happened, as text; a meta-line is not worth synthesizing.
-	if (!answer.trim()) {
-		await transport.send(chatId, "(no text reply)");
-		return;
-	}
-	if (!audio || !transport.sendVoice) {
-		await transport.send(chatId, answer);
-		return;
-	}
+	const text = reply.text.trim() ? reply.text : "(no text reply)";
 	const started = Date.now();
 	try {
-		await transport.sendVoice(chatId, audio);
+		await transport.deliver(chatId, { ...reply, text });
 	} catch (error) {
+		if (!reply.audio) throw error;
 		console.error(`[tts] voice reply failed on ${transport.name}, falling back to text:`, error);
-		await transport.send(chatId, answer);
+		await transport.send(chatId, text, reply);
 		return;
 	}
-	const seconds = wavDuration(audio.data);
-	const kb = Math.round(audio.data.length / 1024);
-	console.debug(`[tts] voice reply delivered on ${transport.name} in ${((Date.now() - started) / 1000).toFixed(1)} s (${seconds ?? "?"} s of audio, ${kb} KB wav)`);
+	if (reply.audio) {
+		const seconds = wavDuration(reply.audio.data);
+		const kb = Math.round(reply.audio.data.length / 1024);
+		console.debug(`[tts] voice reply delivered on ${transport.name} in ${((Date.now() - started) / 1000).toFixed(1)} s (${seconds ?? "?"} s of audio, ${kb} KB wav)`);
+	}
 }

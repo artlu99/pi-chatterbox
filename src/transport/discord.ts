@@ -8,7 +8,7 @@ import {
 	type Message,
 } from "discord.js";
 import { wavDuration, wavToOpusOgg, wavWaveform } from "../audio.js";
-import type { InboundMessage, Transport, VoiceAudio } from "./types.js";
+import type { InboundMessage, OutboundReply, Transport } from "./types.js";
 
 /** Discord rejects message content longer than this many characters. */
 export const DISCORD_MAX_LENGTH = 2000;
@@ -150,6 +150,8 @@ export class DiscordTransport implements Transport {
 	/** Told to the model each turn, since it shapes how answers should be written. */
 	readonly context =
 		"Channel: Discord (a chat app). Replies render Markdown. A reply longer than 2000 characters is split into several messages, so keep each reply as short as the task allows.";
+	/** Discord carries voice messages. */
+	readonly voice = true;
 	/** With channels configured, a reply to a message from another channel is posted in the first of them. */
 	readonly mirrorChatId: string | undefined;
 
@@ -237,29 +239,37 @@ export class DiscordTransport implements Transport {
 		}
 	}
 
+	/** The channel to post in. `isTextBased()` alone still admits group DMs, which have no `send` in discord.js's types. */
+	private async textChannel(chatId: string) {
+		const channel = await this.client.channels.fetch(chatId);
+		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
+		return channel;
+	}
+
 	async send(chatId: string, text: string): Promise<void> {
 		this.consumeTyping(chatId); // endTyping normally spent this run's claim; error paths send without it
-		const channel = await this.client.channels.fetch(chatId);
-		// `isTextBased()` alone still admits group DMs, which have no `send` in discord.js's types.
-		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
+		const channel = await this.textChannel(chatId);
 		for (const part of chunk(text)) await channel.send({ content: part });
 	}
 
 	/**
-	 * Voice reply: the TTS service's WAV → OGG/Opus (ffmpeg) → a Discord voice message,
-	 * carrying duration and waveform metadata so the bubble renders its real shape.
-	 * Without ffmpeg the plain WAV is attached as a regular file instead (it plays, minus the bubble) —
-	 * and so it is when Discord refuses the voice message itself; only if that attachment is refused
-	 * too does the reply fall back to text (deliverReply).
+	 * Settle a reply in whatever this channel takes first: a voice message (the TTS service's WAV →
+	 * OGG/Opus by ffmpeg, with duration and waveform so the bubble renders its real shape), then the
+	 * WAV as a regular attachment (it plays, minus the bubble) — without ffmpeg, or when Discord
+	 * refuses the voice message, since Send Voice Messages is its own permission — and then the text.
+	 * Nothing here is idempotent (Discord has no request ids), so a reply redelivered after a crash
+	 * can appear twice: the delivery sweep's at-least-once, as before.
 	 */
-	async sendVoice(chatId: string, audio: VoiceAudio): Promise<void> {
-		this.consumeTyping(chatId); // voice-first replies never reach send()
-		const channel = await this.client.channels.fetch(chatId);
-		if (!channel?.isTextBased() || !("send" in channel)) throw new Error(`Discord channel ${chatId} is not a text channel`);
-		const duration = wavDuration(audio.data);
-		const waveform = wavWaveform(audio.data);
+	async deliver(chatId: string, reply: OutboundReply): Promise<void> {
+		if (!reply.audio) return this.send(chatId, reply.text);
+		this.consumeTyping(chatId); // a voice reply never reaches send()
+		const channel = await this.textChannel(chatId);
+		const { data, name } = reply.audio;
+		const duration = wavDuration(data);
+		const waveform = wavWaveform(data);
+		const why = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 		try {
-			const ogg = await wavToOpusOgg(audio.data);
+			const ogg = await wavToOpusOgg(data);
 			await channel.send({
 				flags: [MessageFlags.IsVoiceMessage],
 				files: [
@@ -275,9 +285,15 @@ export class DiscordTransport implements Transport {
 			return;
 		} catch (error) {
 			// Either step: without ffmpeg the WAV is all there is, and a voice message Discord refuses still plays as a regular attachment.
-			console.error(`[discord] voice message not sent (${error instanceof Error ? error.message : error}); sending the WAV as a regular file instead`);
+			console.error(`[discord] voice message not sent (${why(error)}); sending the WAV as a regular file instead`);
 		}
-		await channel.send({ files: [{ attachment: Buffer.from(audio.data), name: audio.name }] });
+		try {
+			await channel.send({ files: [{ attachment: Buffer.from(data), name }] });
+			return;
+		} catch (error) {
+			console.error(`[discord] the audio was refused as an attachment too (${why(error)}); sending the text`);
+		}
+		await this.send(chatId, reply.text);
 	}
 
 	async stop(): Promise<void> {

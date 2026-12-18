@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { wavToMp3 } from "../audio.js";
 import { planReplay, REPLAY_WINDOW_MS } from "../replay.js";
-import type { InboundMessage, Transport, VoiceAudio } from "./types.js";
+import type { InboundMessage, OutboundReply, Transport } from "./types.js";
 
 /** The protocol's error codes the transport acts on (PROTOCOL.md §1.1). */
 const DENIED = -32001;
@@ -36,7 +36,7 @@ export interface ApronMessage {
 	log_id?: string;
 	room_id?: string;
 	from?: { user_id: string; name?: string };
-	body?: { text?: string };
+	body?: { text?: string; embeds?: Array<{ url?: string }> };
 	deleted?: boolean;
 }
 
@@ -172,6 +172,8 @@ export class ApronTransport implements Transport {
 	/** The sign-in of the connection being opened; null once it settled (and throughout a background reconnect). */
 	private ready: ReturnType<typeof Promise.withResolvers<void>> | null = null;
 	private me = "";
+	/** Whether this server takes uploads (`embed:upload`). Without them Apron carries no voice. */
+	private uploads = true;
 	private signedIn = false;
 	private everConnected = false;
 	private stopped = false;
@@ -252,10 +254,12 @@ export class ApronTransport implements Transport {
 		await this.open();
 	}
 
-	async send(chatId: string, text: string): Promise<void> {
-		// The agent has a shell and this token is a file on its disk: it must never quote the credential into a room.
-		if (this.token) text = text.split(this.token).join("[redacted]");
-		await this.request("message", { room_id: chatId, body: { text, format: "markdown" } });
+	get voice(): boolean {
+		return this.uploads;
+	}
+
+	async send(chatId: string, text: string, reply?: Pick<OutboundReply, "key" | "replyTo">): Promise<void> {
+		await this.request("message", { ...this.addressing(chatId, reply), body: { text: this.redact(text), format: "markdown" } }, reply?.key);
 	}
 
 	/**
@@ -264,7 +268,24 @@ export class ApronTransport implements Transport {
 	 * and the bytes go there by PUT. MP3 rather than Discord's OGG/Opus, which WebKit will not play;
 	 * without an MP3 encoder the WAV goes up as it is.
 	 */
-	async sendVoice(chatId: string, audio: VoiceAudio): Promise<void> {
+	/**
+	 * Settle a reply as one message. With audio, the message is posted with an `upload` embed and the
+	 * bytes go to the write URL the result carries (MP3: Apron has no voice bubble, and MP3 is the one
+	 * codec every player takes). A server that refuses them keeps the post, so the text is saved onto
+	 * that same message — never an empty bubble, and a second message only if the server cannot edit.
+	 *
+	 * The post's request id comes from the reply's key, and the server answers a repeat of it with the
+	 * message it already made (checked on apron-go/11, 2026-12-17): the same write URL while the audio
+	 * is still pending, and no `embeds` once the message is settled. So a reply redelivered after a
+	 * crash posts once. A repeat must carry exactly the same params, or the server refuses the id.
+	 */
+	async deliver(chatId: string, reply: OutboundReply): Promise<void> {
+		const { text, audio, key } = reply;
+		if (!audio) return this.send(chatId, text, reply);
+		if (!this.uploads) {
+			console.warn("[apron] this server takes no uploads; the reply goes out as text");
+			return this.send(chatId, text, reply);
+		}
 		let bytes = audio.data;
 		let type = audio.mimeType;
 		let name = audio.name;
@@ -275,14 +296,65 @@ export class ApronTransport implements Transport {
 		} catch (error) {
 			console.error("[apron] MP3 encoding failed, uploading the WAV as it is:", error instanceof Error ? error.message : error);
 		}
-		const posted = await this.request<PostResult>("message", { room_id: chatId, body: { embeds: [{ kind: "upload", title: name }] } });
+		const posted = await this.request<PostResult>("message", { ...this.addressing(chatId, reply), body: { embeds: [{ kind: "upload", title: name }] } }, key && `audio-${key}`);
 		const writeUrl = posted.embeds?.[0]?.write_url;
-		if (!writeUrl) throw new Error("Apron took the message but returned no upload URL for its audio");
-		const response = await this.fetcher(writeUrl, { method: "PUT", headers: { "Content-Type": type }, body: Buffer.from(bytes) });
+		if (!writeUrl) {
+			if (!key) throw new Error("Apron took the message but returned no upload URL for its audio");
+			// A repeat the server already answered. The message is usually settled — the audio landed, or an
+			// earlier attempt put the text there. If the upload expired unwritten, settle it now.
+			if (!(await this.settled(chatId, posted.message_id))) await this.keepText(chatId, reply, posted.message_id);
+			return;
+		}
+		let response: Response;
+		try {
+			response = await this.fetcher(writeUrl, { method: "PUT", headers: { "Content-Type": type }, body: Buffer.from(bytes) });
+		} catch (error) {
+			// The write's answer was lost. The audio may have landed: ask the room before treating this as a
+			// failure, or the text would go out beside a voice message that is already there.
+			if (await this.settled(chatId, posted.message_id).catch(() => false)) return;
+			throw error;
+		}
 		if (response.ok) return;
-		// The server keeps the post without its embed: an empty bubble helps nobody.
-		await this.request("message", { message_id: posted.message_id, room_id: chatId, deleted: true }).catch(() => {});
-		throw new Error(`Apron refused the audio upload: HTTP ${response.status} ${(await response.text()).slice(0, 200)}`);
+		console.error(`[apron] audio refused (HTTP ${response.status} ${(await response.text()).slice(0, 200)}); keeping the reply as text`);
+		await this.keepText(chatId, reply, posted.message_id);
+	}
+
+	/**
+	 * The audio did not land on `messageId`, so that message becomes the text reply. A server with
+	 * `edit` takes a save. One without it gets the text as its own message first, and only then has the
+	 * empty post removed — never the other way round, or a crash between the two would lose the reply.
+	 */
+	private async keepText(chatId: string, reply: OutboundReply, messageId: string): Promise<void> {
+		const saved = await this.request("message", { message_id: messageId, ...this.addressing(chatId, reply), body: { text: this.redact(reply.text), format: "markdown" } }, reply.key && `text-${reply.key}`)
+			.then(() => true, () => false);
+		if (saved) return;
+		await this.send(chatId, reply.text, reply);
+		await this.request("message", { message_id: messageId, room_id: chatId, deleted: true }, reply.key && `drop-${reply.key}`).catch(() => {});
+	}
+
+	/**
+	 * Whether a message already carries its settled reply — its audio, its text, or a removal, since the
+	 * ladder removes a message only after its text went out — read from the room's newest records. A
+	 * message too old to be among them was posted long enough ago to count.
+	 */
+	private async settled(chatId: string, messageId: string): Promise<boolean> {
+		const page = await this.request<HistoryResult>("history", { room_id: chatId, limit: 200 });
+		const newest = (page.messages ?? []).filter((m) => m.message_id === messageId).at(-1); // ascending: the last is the newest
+		return !newest || newest.deleted === true || Boolean(newest.body?.embeds?.[0]?.url || newest.body?.text);
+	}
+
+	/**
+	 * The parts of a post that say where it lands and, when it answers exactly one message of this
+	 * channel, what it answers. Apron message ids are the log positions of their creation — digits — so
+	 * a folded batch ("first..last"), or a message of another channel, is not quoted.
+	 */
+	private addressing(chatId: string, reply?: Pick<OutboundReply, "key" | "replyTo">): { room_id: string; reply_to?: { message_id: string } } {
+		return { room_id: chatId, ...(reply?.replyTo && /^\d+$/.test(reply.replyTo) ? { reply_to: { message_id: reply.replyTo } } : {}) };
+	}
+
+	/** The agent has a shell and this token is a file on its disk: it must never quote the credential into a room. */
+	private redact(text: string): string {
+		return this.token ? text.split(this.token).join("[redacted]") : text;
 	}
 
 	/** The inference turn is over: typing stops before delivery work (the voice upload), as on Discord. */
@@ -343,7 +415,7 @@ export class ApronTransport implements Transport {
 			}
 		}
 		if (frame.method === "server") void this.greeted(frame.params as { auth?: string[]; title?: string; ping?: number });
-		else if (frame.method === "message") this.deliver(frame.params as ApronMessage);
+		else if (frame.method === "message") this.broadcast(frame.params as ApronMessage);
 		else if (frame.error && frame.id === undefined) {
 			// Not a reply: the server refusing the connection itself, such as at capacity. It may close after one.
 			if (frame.error.data?.retry_after) this.retryAfterMs = frame.error.data.retry_after * 1000;
@@ -352,8 +424,12 @@ export class ApronTransport implements Transport {
 		}
 	}
 
-	private async greeted(server: { auth?: string[]; title?: string; ping?: number }): Promise<void> {
+	private async greeted(server: { auth?: string[]; title?: string; ping?: number; capabilities?: string[] }): Promise<void> {
 		clearInterval(this.pingTimer);
+		if (this.uploads && !server.capabilities?.includes("embed:upload")) {
+			this.uploads = false;
+			console.warn('apron: this server does not advertise "embed:upload": it takes no audio, so voice replies go out as text here');
+		}
 		if (server.ping) {
 			this.pingTimer = setInterval(() => this.notify("ping"), server.ping * 1000);
 			this.pingTimer.unref();
@@ -442,7 +518,7 @@ export class ApronTransport implements Transport {
 	}
 
 	/** A message broadcast live: new messages only, never the agent's own posts. */
-	private deliver(message: ApronMessage): void {
+	private broadcast(message: ApronMessage): void {
 		if (!message) return;
 		this.lastLogId = Math.max(this.lastLogId, Number(message.log_id) || 0);
 		if (this.stopped || !this.onMessage) return;
@@ -516,10 +592,12 @@ export class ApronTransport implements Transport {
 		});
 	}
 
-	/** A request that waits out a rate limit: the same id, method and params go out again after `retry_after`. */
-	private async request<T = Record<string, never>>(method: string, params: unknown): Promise<T> {
-		// Random, one per operation: the server keeps each user's latest ids across connections and refuses a reused one.
-		const id = randomUUID();
+	/**
+	 * A request that waits out a rate limit: the same id, method and params go out again after `retry_after`.
+	 * The id is random unless the caller names the operation — a reply's key — so a repeat of it is recognised.
+	 */
+	private async request<T = Record<string, never>>(method: string, params: unknown, id: string = randomUUID()): Promise<T> {
+		// Random by default, one per operation: the server keeps each user's latest ids across connections and refuses a reused one.
 		for (;;) {
 			try {
 				return await this.call<T>(method, params, id);
