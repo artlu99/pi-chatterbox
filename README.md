@@ -168,5 +168,7 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   wallet smoke test.
 - `FUTURE_CONSIDERATIONS_FOR_MESSAGING_ADAPTERS.md` — what adopting a second
   chat platform would take, and in what order.
-- `bun run test` (unit), `bun run test:e2e` (the live path against fakes), `bun run fakes` (those fakes on their own, to run the bot with no real server),
+- `bun run test` (unit), `bun run test:e2e` (the live path against fakes), `bun run fakes` (those fakes on their own, to run the bot with no real server);
+  `e2e/aprond.private.toml` runs the real Apron server privately, with throwaway
+  accounts, for what a fake cannot show.
   `bun run typecheck`.

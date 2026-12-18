@@ -1,0 +1,41 @@
+# A private Apron server for wire tests: the real aprond-tokens, on loopback, with throwaway
+# accounts and throwaway state. Nothing here is a secret — the server writes a fresh token into
+# tokens/<id> at each start. When a fake cannot prove something (a wire fact, the web client), this
+# stands in for the live server. AGENTS.md, "Testing without real servers".
+#
+#   mkdir -p /tmp/aprond-private && cd /tmp/aprond-private        # the paths below are relative to here
+#   /path/to/aprond-tokens --config /path/to/pi-chatterbox/e2e/aprond.private.toml
+#
+# Accounts: tester (you, an admin) and tracebot (the bot). Written against apron-server-go
+# b9ca7aa and run on 2026-12-18; re-check the keys after a server upgrade.
+
+addr = "127.0.0.1:18080"
+public-url = "http://127.0.0.1:18080"
+origin = ["http://127.0.0.1:18080"]
+client-origin = []
+disable-guests = true
+title = "pi-chatterbox private test"
+welcome = "A throwaway server: nothing here is kept."
+role = ["admin=tester"]
+store = "sqlite:data/aprond.db"
+# The web client is served only when this names a build of it; set it to watch a room in a browser.
+# static-dir = "/path/to/an/apron-web/build"
+
+[tokens]
+id = ["tester", "tracebot"]
+dir = "tokens"
+lifetime-days = 1
+revoke = []
+
+[webauthn]
+# Passkeys stay configured or aprond refuses to start; none can be used on a plain-http address.
+rp-id = "localhost"
+
+[upload]
+dir = "data/uploads"
+
+[history]
+max-age-days = 1
+
+[push]
+disable = true
