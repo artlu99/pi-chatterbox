@@ -1,7 +1,7 @@
 # pi-chatterbox
 
-A personal agent that lives in your Discord. You message it, it answers — with
-its own voice, when it can — and it remembers everything you have ever told it.
+A personal agent that lives in your Apron or Discord. You message, it answers with
+its own voice and remembers everything you have ever told it.
 
 It runs on your machine, under your API keys. There is no service in the middle:
 your conversations leave the box only as model requests, and nothing about the
