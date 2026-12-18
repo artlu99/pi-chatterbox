@@ -983,6 +983,9 @@ interface Accept {
  * checks one: the envelope's `accepted` is the challenge's Base entry verbatim, and the signature
  * recovers the payer over the EIP-3009 authorization. The statuses and bodies are what
  * kat.imgnai.com answered anonymous calls on 2026-12-18.
+ *
+ * Every way the real wire can fail, or simply behave differently, is a switch below that puts the
+ * fake in that state; the defaults are the happy path.
  */
 export class FakeImgn {
 	readonly server: Server;
@@ -993,16 +996,49 @@ export class FakeImgn {
 	reserveUsd = 0.052;
 	/** The reply text for a served chat turn. */
 	chatReply = () => "IMGNAI-REPLY";
+
+	// — what the fake does, off by default —
+
+	/** The only Bearer the key front door serves; another one gets the real 401. Unset: any Bearer is served. */
+	apiKey: string | null = null;
+	/** Every wallet proof is refused, as one of another format is on the real wire. */
+	refuseProofs = false;
+	/** A served wallet call answers 402 whatever the balance: a door that stays shut. */
+	refuseChat = false;
+	/** A served call answers 200 with a body that is not a completion. */
+	replyWithoutChoices = false;
+	/** A top-up challenge quotes this amount, whatever the request asked for. */
+	quoteUsd: number | null = null;
+	/**
+	 * The paid retry of a top-up is refused — with `refusePayments`, in the words the live API
+	 * answered a correctly shaped, signed top-up from an unfunded wallet on 2026-12-18
+	 * (runbooks/IMGN_X402.md, Stage 0b).
+	 */
+	refusePayments = false;
+	/** An accepted top-up shows on the balance only after this many more balance reads: a credit that lands late. */
+	settleAfterPolls = 0;
+	/** The next served wallet call answers with this one tool call instead of text. */
+	toolCall: { name: string; arguments: string } | null = null;
+
+	// — what the fake saw —
+
 	/** Every chat request: which front door it used, and the parsed body. */
 	readonly chatRequests: Array<{ authorization: string | undefined; siwx: string | undefined; body: Record<string, unknown> }> = [];
 	/** The wallet proofs of wallet-authenticated attempts, in arrival order (freshness = unequal). */
 	readonly siwxHeaders: string[] = [];
 	/** Every top-up request's body, discovery and paid retry alike. */
 	readonly topUpBodies: string[] = [];
-	/** The payment headers of top-ups the fake accepted. */
+	/** The payment headers of top-ups the fake accepted, and the header name each arrived under. */
 	readonly payments: string[] = [];
+	readonly paymentHeaderNames: string[] = [];
+	/** The payment headers of top-ups the fake refused. */
+	readonly refusedPayments: string[] = [];
 	/** Balance-route addresses requested. */
 	readonly balanceFetches: string[] = [];
+
+	/** An accepted top-up not yet on the balance, for `settleAfterPolls`. */
+	private unsettledUsd = 0;
+	private pollsSinceTopUp = 0;
 
 	constructor() {
 		this.server = createServer((req, res) =>
@@ -1071,7 +1107,7 @@ export class FakeImgn {
 			const envelope = JSON.parse(Buffer.from(payment, "base64").toString("utf8"));
 			const authorization = envelope.payload.authorization;
 			if (envelope.x402Version !== 2 || !isDeepStrictEqual(envelope.accepted, accept)) return undefined;
-			if (authorization.to !== accept.payTo || authorization.value !== accept.amount || authorization.validBefore * 1000 < Date.now()) {
+			if (authorization.to !== accept.payTo || authorization.value !== accept.amount || Number(authorization.validBefore) * 1000 < Date.now()) {
 				return undefined;
 			}
 			// EIP-3009, spelled out here rather than imported, so the fake judges the client's signature on its own.
@@ -1096,6 +1132,18 @@ export class FakeImgn {
 		}
 	}
 
+	/** A non-streaming completion as the wallet front door answers one; the balance the call left is in `usage.imgnai`. */
+	private completion(message: Record<string, unknown>) {
+		return {
+			id: "chatcmpl-e2e",
+			object: "chat.completion",
+			created: 1,
+			model: "glm-4-7-flash",
+			choices: [{ index: 0, message: { role: "assistant", ...message }, finish_reason: message.tool_calls ? "tool_calls" : "stop" }],
+			usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8, imgnai: { wallet_balance_after_decimal: this.balanceUsd.toFixed(6) } },
+		};
+	}
+
 	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		const path = new URL(req.url ?? "/", "http://localhost").pathname;
 		const raw = (await readBody(req)).toString("utf8");
@@ -1105,8 +1153,11 @@ export class FakeImgn {
 			const body = JSON.parse(raw || "{}") as Record<string, unknown>;
 			this.chatRequests.push({ authorization: req.headers.authorization, siwx: proof, body });
 			// Key mode streams. The wallet must not — and must prove itself first.
-			if (req.headers.authorization) return this.serve(res, this.sse());
-			if (!this.walletOf(proof)) return json(res, 401, { detail: "X-Sign-In-With-X message must include the network." });
+			if (req.headers.authorization) {
+				if (this.apiKey !== null && req.headers.authorization !== `Bearer ${this.apiKey}`) return json(res, 401, { detail: "Invalid API credentials" });
+				return this.serve(res, this.sse());
+			}
+			if (this.refuseProofs || !this.walletOf(proof)) return json(res, 401, { detail: "X-Sign-In-With-X message must include the network." });
 			this.siwxHeaders.push(proof!);
 			if (body.stream === true) {
 				return json(res, 400, {
@@ -1117,13 +1168,28 @@ export class FakeImgn {
 					},
 				});
 			}
-			if (this.balanceUsd < this.reserveUsd) return this.challenge(res, this.reserveUsd, url);
+			if (this.refuseChat || this.balanceUsd < this.reserveUsd) return this.challenge(res, this.reserveUsd, url);
 			this.balanceUsd -= 0.01;
-			return this.serve(res, JSON.stringify(this.completion()));
+			if (this.replyWithoutChoices) return this.serve(res, JSON.stringify({ object: "chat.completion", note: "nothing came back" }));
+			const toolCall = this.toolCall;
+			this.toolCall = null;
+			return this.serve(
+				res,
+				JSON.stringify(
+					toolCall
+						? this.completion({ content: null, tool_calls: [{ id: "call_e2e_1", type: "function", function: toolCall }] })
+						: this.completion({ content: this.chatReply(), reasoning_content: "canned imgnAI reasoning" }),
+				),
+			);
 		}
 		if (req.method === "GET" && path.startsWith("/v1/x402/balance/")) {
-			if (!this.walletOf(proof)) return json(res, 401, { detail: "X-Sign-In-With-X message must include the network." });
+			if (this.refuseProofs || !this.walletOf(proof)) return json(res, 401, { detail: "X-Sign-In-With-X message must include the network." });
 			this.balanceFetches.push(path);
+			// A late credit lands once `settleAfterPolls` reads have gone past.
+			if (this.unsettledUsd > 0 && ++this.pollsSinceTopUp > this.settleAfterPolls) {
+				this.balanceUsd += this.unsettledUsd;
+				this.unsettledUsd = 0;
+			}
 			const decimal = this.balanceUsd.toFixed(6);
 			return json(res, 200, {
 				wallet_address: path.slice("/v1/x402/balance/".length),
@@ -1138,17 +1204,39 @@ export class FakeImgn {
 		}
 		if (req.method === "POST" && path === "/v1/x402/top-up") {
 			this.topUpBodies.push(raw);
-			// No body asks for $1, as the live discovery call does.
-			const usd = Number((JSON.parse(raw || '{"amount_usdc":"1.00"}') as { amount_usdc: string }).amount_usdc);
-			const payment = (req.headers["payment-signature"] ?? req.headers["x-402-payment"]) as string | undefined;
+			// No body asks for $1, as the live discovery call does; `quoteUsd` overrides what is quoted.
+			const usd = this.quoteUsd ?? Number((JSON.parse(raw || '{"amount_usdc":"1.00"}') as { amount_usdc: string }).amount_usdc);
+			const name = req.headers["payment-signature"] ? "payment-signature" : "x-402-payment";
+			const payment = req.headers[name] as string | undefined;
 			if (!payment) return this.challenge(res, usd, url);
-			const payer = this.pays(payment, this.quote(usd));
-			if (!payer) return json(res, 402, { detail: "The x402 payment did not match the requirements." });
+			// A refusal here leaves the balance untouched; a payment that does not check out is refused too.
+			const payer = this.refusePayments ? undefined : this.pays(payment, this.quote(usd));
+			if (!payer) {
+				this.refusedPayments.push(payment);
+				return json(
+					res,
+					402,
+					this.refusePayments
+						? {
+								x402Version: 2,
+								error:
+									"Coinbase x402 facilitator POST /settle failed with HTTP 400: failed to unpack result: abi: attempting to unmarshal an empty string while arguments are expected",
+								accepts: [],
+							}
+						: { detail: "The x402 payment did not match the requirements." },
+				);
+			}
 			this.payments.push(payment);
-			this.balanceUsd += usd;
+			this.paymentHeaderNames.push(name);
+			if (this.settleAfterPolls > 0) {
+				this.unsettledUsd += usd;
+				this.pollsSinceTopUp = 0;
+			} else {
+				this.balanceUsd += usd;
+			}
 			const decimal = usd.toFixed(6);
 			return json(res, 200, {
-				wallet_address: getAddress(JSON.parse(Buffer.from(payment, "base64").toString("utf8")).payload.authorization.from),
+				wallet_address: payer,
 				network: "eip155:8453",
 				asset: USDC_BASE,
 				currency: "USDC",
@@ -1159,18 +1247,6 @@ export class FakeImgn {
 			});
 		}
 		json(res, 404, { detail: `e2e fake imgnAI has no route for ${req.method} ${path}` });
-	}
-
-	/** A non-streaming completion, as the wallet front door answers; the balance the call left is in `usage.imgnai`. */
-	private completion() {
-		return {
-			id: "chatcmpl-e2e",
-			object: "chat.completion",
-			created: 1,
-			model: "glm-4-7-flash",
-			choices: [{ index: 0, message: { role: "assistant", content: this.chatReply(), reasoning_content: "canned imgnAI reasoning" }, finish_reason: "stop" }],
-			usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8, imgnai: { wallet_balance_after_decimal: this.balanceUsd.toFixed(6) } },
-		};
 	}
 
 	/** OpenAI-style SSE for the key front door: a reasoning delta, the text delta, the stop. */
