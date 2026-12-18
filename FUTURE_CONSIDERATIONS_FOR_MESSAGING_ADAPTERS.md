@@ -23,6 +23,15 @@ so each new adapter is only the platform-specific remainder.
   Apron only (`src/replay.ts`): after a dropped connection and after a restart alike, bounded and
   folded into a few turns. Positions come from the channel; the policy is channel-agnostic.
 
+  Since 2026-12-18, the pieces a channel cannot be built without are written once: the access
+  check is `allowlist()` (`src/transport/allow.ts`), called by every constructor (P1 — kept per
+  channel rather than moved into `index.ts`, because ids are a channel's own); `chunk()` is
+  `src/text.ts` with the limit as a parameter (P4); the working indicator's bookkeeping is
+  `Typing` (`src/transport/typing.ts`), and `index.ts` ends it once per turn (P5); redaction is
+  the core's (`src/redact.ts`). The bridge P8 asked for exists as the delivery sweep, and a
+  transport conformance list (item 5 below) is still not built: each channel carries the same
+  scenarios in its own test file.
+
 ## The decision that shapes everything else: four doors, or one agent with four doors
 
 **A. One process per platform, each with its own profile.** Costs nothing new. Each platform

@@ -11,6 +11,8 @@ import {
 } from "discord.js";
 import { wavDuration, wavToOpusOgg, wavWaveform } from "../audio.js";
 import { OWN_MESSAGES_KEPT, reactionNote } from "../notes.js";
+import { chunk } from "../text.js";
+import { allowlist, idList } from "./allow.js";
 import type { InboundMessage, OutboundReply, Transport } from "./types.js";
 
 /** Discord rejects message content longer than this many characters. */
@@ -138,27 +140,6 @@ function emojiOf(emoji: MessageReaction["emoji"]): string {
 	return emoji.id ? `:${emoji.name}:` : (emoji.name ?? emoji.toString());
 }
 
-/**
- * Split text into Discord-sized messages, cutting at the best boundary inside the limit:
- * a paragraph break, then a line break, then a space; a hard cut when there is none.
- * Only the separators between parts are dropped, nothing else.
- */
-export function chunk(text: string, maxLength = DISCORD_MAX_LENGTH): string[] {
-	const parts: string[] = [];
-	let rest = text;
-	while (rest.length > maxLength) {
-		const head = rest.slice(0, maxLength);
-		let cut = Math.max(head.lastIndexOf("\n\n"), head.lastIndexOf("\n"), head.lastIndexOf(" "));
-		if (cut <= 0) cut = maxLength;
-		// Never split a surrogate pair (an emoji) in half.
-		if (cut < rest.length && /[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
-		parts.push(rest.slice(0, cut));
-		rest = rest.slice(cut).replace(/^\s+/, "");
-	}
-	if (rest) parts.push(rest);
-	return parts;
-}
-
 /** Turn discord.js's errors into the message a person needs. */
 export function describe(error: unknown): Error {
 	const { code, status, message } = (error ?? {}) as { code?: unknown; status?: unknown; message?: unknown };
@@ -182,8 +163,6 @@ export function describe(error: unknown): Error {
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }
-
-const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);
 
 /** How long Discord shows a "typing" indicator after one call. */
 const TYPING_MS = 10_000;
@@ -229,14 +208,13 @@ export class DiscordTransport implements Transport {
 	constructor(options: DiscordOptions) {
 		this.token = options.token?.trim() ?? "";
 		if (!this.token) throw new Error("DiscordTransport: DISCORD_BOT_TOKEN is not set.");
-		const userIds = new Set(options.allowedUserIds.map((id) => id.trim()).filter(Boolean));
-		if (userIds.size === 0) {
-			throw new Error(
-				"DiscordTransport: DISCORD_ALLOWED_USER_IDS is empty. The agent can run shell commands on this machine, " +
-					"so only the Discord user ids listed there may talk to it. To find yours: Discord → Settings → Advanced → " +
-					"Developer Mode, then right-click your name → Copy User ID.",
-			);
-		}
+		const userIds = allowlist(
+			options.allowedUserIds,
+			"DiscordTransport",
+			"DISCORD_ALLOWED_USER_IDS",
+			"Discord user ids",
+			"To find yours: Discord → Settings → Advanced → Developer Mode, then right-click your name → Copy User ID.",
+		);
 		const channelIds = new Set((options.allowedChannelIds ?? []).map((id) => id.trim()).filter(Boolean));
 		this.allow = { botId: "", userIds, channelIds };
 		this.mirrorChatId = channelIds.values().next().value;
@@ -318,7 +296,7 @@ export class DiscordTransport implements Transport {
 	async send(chatId: string, text: string): Promise<void> {
 		this.consumeTyping(chatId); // endTyping normally spent this run's claim; error paths send without it
 		const channel = await this.textChannel(chatId);
-		for (const part of chunk(text)) await channel.send({ content: part });
+		for (const part of chunk(text, DISCORD_MAX_LENGTH)) await channel.send({ content: part });
 	}
 
 	/**

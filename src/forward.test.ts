@@ -111,6 +111,37 @@ test("sweep: an unanswered input notifies the chat as text — a string detail r
 	}
 });
 
+test("sweep: a credential the agent echoed never reaches a chat — cut from the answer before it is spoken, and from a notice", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "forward-"));
+	const token = "discord-token-0123456789abcdef";
+	const saved = process.env.DISCORD_BOT_TOKEN;
+	process.env.DISCORD_BOT_TOKEN = token;
+	try {
+		const { transport, sent } = fakeTransport();
+		const spoken: string[] = [];
+		const hearing = { speak: async (text: string) => (spoken.push(text), audio) } as unknown as PocketTts;
+		const forwarder = await Forwarder.open({
+			inputsSince: journal([
+				{ id: 3, requestId: "discord:55:9", status: "done", answerId: 100 },
+				{ id: 4, requestId: "discord:55:10", status: "unanswered", reason: "model_error", detail: `bad key ${token}` },
+			]),
+			entryText: async (id) => `run this: curl -H "Authorization: Bearer ${token}" (answer ${id})`,
+			transports: [transport],
+			tts: hearing,
+			cursorFile: seed(dir),
+		});
+		await forwarder.sweep();
+		assert.deepEqual(spoken, ['run this: curl -H "Authorization: Bearer [redacted]" (answer 100)']);
+		assert.deepEqual(sent, [
+			{ kind: "voice", chatId: "55", name: "reply.wav" },
+			{ kind: "text", chatId: "55", text: "run ended without an answer: model_error (bad key [redacted])" },
+		]);
+	} finally {
+		if (saved === undefined) delete process.env.DISCORD_BOT_TOKEN;
+		else process.env.DISCORD_BOT_TOKEN = saved;
+	}
+});
+
 test("sweep: a permanently failing send is given up on after five sweeps, unblocking the replies behind it", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "forward-"));
 	const errors: string[] = [];

@@ -1,4 +1,5 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
+import { redact } from "./redact.js";
 import type { OutboundReply, Transport } from "./transport/types.js";
 import { deliverReply, voiceFor } from "./deliver.js";
 import type { PocketTts } from "./tts.js";
@@ -141,7 +142,8 @@ export class Forwarder {
 								`[delivery] submission ${input.id} names no chat on any of "${this.opts.transports.map((t) => t.name).join(", ")}" (requestId ${JSON.stringify(input.requestId)}); marked delivered`,
 							);
 						} else if (input.status === "done") {
-							const text = input.answerId === undefined ? "(empty answer)" : await this.opts.entryText(input.answerId);
+							// Redacted before anything is made of it: the voice would otherwise speak what the text cannot say.
+						const text = input.answerId === undefined ? "(empty answer)" : redact(await this.opts.entryText(input.answerId));
 							// One reply for every channel: synthesized once, then each channel settles it in parallel (src/deliver.ts).
 							const reply: OutboundReply = {
 								text,
@@ -158,7 +160,7 @@ export class Forwarder {
 							// rides along; an object detail is raw provider JSON — logged, not bubbled.
 							const plain = typeof input.detail === "string" && input.detail;
 							if (!plain && input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
-							const notice = `run ended without an answer: ${input.reason}${plain ? ` (${input.detail})` : ""}`;
+							const notice = redact(`run ended without an answer: ${input.reason}${plain ? ` (${input.detail})` : ""}`);
 							const quoted = messageIdOf(input.requestId);
 							await this.everywhere(origin, chatId, (transport, chat) =>
 								transport.send(chat, notice, { key: `u${input.id}`, replyTo: transport === origin ? quoted : undefined }),

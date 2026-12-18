@@ -9,6 +9,7 @@ import { ReplayCursor, planReplay } from "./replay.js";
 import { Notes } from "./notes.js";
 import { Persona } from "./persona.js";
 import { liveReplies, Trace } from "./trace.js";
+import { redact } from "./redact.js";
 import type { InboundMessage, LiveReply, Transport } from "./transport/types.js";
 import { CliTransport } from "./transport/cli.js";
 import { acquireProfileLock } from "./single-writer.js";
@@ -216,7 +217,7 @@ async function main(): Promise<void> {
 					? {
 							live: (state) => {
 								const shown = trace.update(state);
-								if (shown !== undefined) for (const live of lives) live.show(shown);
+								if (shown !== undefined) for (const live of lives) live.show(redact(shown));
 							},
 							settled: (key) => {
 								for (const live of lives) live.settled(key);
@@ -233,7 +234,7 @@ async function main(): Promise<void> {
 			transport.endTyping?.(msg.chatId); // the turn is over for this channel too; its error send follows
 			// The bubble keeps a readable sentence; the full error — provider JSON and all — is in
 			// the log line above.
-			const message = err instanceof Error ? err.message : String(err);
+			const message = redact(err instanceof Error ? err.message : String(err));
 			const short = message.length > 300 ? `${message.slice(0, 300).trimEnd()} …` : message;
 			// No reply will settle the run's live messages now: this channel's takes the error, a mirror's is dropped —
 			// dropped even when the error itself cannot be sent.

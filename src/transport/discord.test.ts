@@ -6,16 +6,7 @@ import { join } from "node:path";
 import type { Client, Message, MessageReaction, User } from "discord.js";
 import { GatewayIntentBits, MessageFlags } from "discord.js";
 import { wavWaveform } from "../audio.js";
-import {
-	DISCORD_MAX_LENGTH,
-	DiscordTransport,
-	chunk,
-	classify,
-	classifyReaction,
-	describe,
-	stripBotMention,
-	type Allow,
-} from "./discord.js";
+import { DISCORD_MAX_LENGTH, DiscordTransport, classify, classifyReaction, describe, stripBotMention, type Allow } from "./discord.js";
 
 const OWNER = "owner-1";
 const BOT = "bot-1";
@@ -150,36 +141,6 @@ test("stripBotMention: removes the bot's mention, whoever else is mentioned stay
 	assert.equal(stripBotMention(`<@!${BOT}> status?`, BOT), "status?");
 	assert.equal(stripBotMention(`tell <@someone-else> and <@${BOT}> hi`, BOT), "tell <@someone-else> and  hi");
 	assert.equal(stripBotMention("no mentions here", BOT), "no mentions here");
-});
-
-test("chunk: a short reply is one message, unchanged", () => {
-	const text = "Short answer.\n\n- one\n- two";
-	assert.deepEqual(chunk(text), [text]);
-	assert.deepEqual(chunk(""), []);
-});
-
-test("chunk: a long reply is split within Discord's limit and loses nothing", () => {
-	const text = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1}: ${"lorem ipsum dolor sit amet ".repeat(9)}`).join("\n\n");
-	assert.ok(text.length > DISCORD_MAX_LENGTH * 4);
-	const parts = chunk(text);
-	assert.ok(parts.length >= 5);
-	for (const part of parts) {
-		assert.ok(part.length <= DISCORD_MAX_LENGTH, `part of ${part.length} chars`);
-		assert.equal(part, part.trimStart(), "parts don't start with the separator that was cut");
-	}
-	// Only the whitespace at the cuts is dropped: every word survives, in order.
-	assert.deepEqual(parts.join(" ").split(/\s+/).filter(Boolean), text.split(/\s+/).filter(Boolean));
-});
-
-test("chunk: unbroken text is cut at the limit", () => {
-	assert.deepEqual(chunk("x".repeat(4500)).map((p) => p.length), [2000, 2000, 500]);
-});
-
-test("chunk: never splits an emoji (a surrogate pair) in half", () => {
-	const parts = chunk("a".repeat(1999) + "😀" + "b".repeat(10));
-	assert.equal(parts.length, 2);
-	assert.equal(parts[0].length, 1999);
-	assert.ok(parts[1]!.startsWith("😀"));
 });
 
 /** A discord.js Client, as far as the transport uses it. Records what it is told to do. */

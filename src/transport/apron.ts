@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { wavToMp3 } from "../audio.js";
 import { OWN_MESSAGES_KEPT, reactionNote } from "../notes.js";
 import { planReplay, REPLAY_WINDOW_MS } from "../replay.js";
+import { allowlist, idList } from "./allow.js";
+import { Typing } from "./typing.js";
 import type { InboundMessage, LiveReply, OutboundReply, Transport } from "./types.js";
 
 /** The protocol's error codes the transport acts on (PROTOCOL.md §1.1). */
@@ -17,7 +19,6 @@ const TRACE_OPENING = "Thinking…\n\n";
 const AGENT = "pi-chatterbox";
 const utf8 = new TextEncoder();
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);
 /** What a named request is for: twelve characters of SHA-256 over its method, its params, and anything else that makes it this operation. */
 const digest = (method: string, params: unknown, words: string): string => createHash("sha256").update(JSON.stringify([method, params, words])).digest("base64url").slice(0, 12);
 
@@ -245,8 +246,8 @@ export class ApronTransport implements Transport {
 	private readonly mine = new Map<string, string>();
 	private pingTimer: ReturnType<typeof setInterval> | undefined;
 	private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-	/** Per room: how many turns are in flight and the timer that keeps the typing indicator on. */
-	private readonly typing = new Map<string, { waiting: number; timer: ReturnType<typeof setInterval> }>();
+	/** Each room's typing indicator: on while a turn runs there, sent again every few seconds (src/transport/typing.ts). */
+	private readonly typing: Typing;
 	/** Each room's live message — the run's trace, which its reply settles. At most one per room: runs are sequential. */
 	private readonly live = new Map<string, LiveMessage>();
 	/** Whether this server takes live text (`embed:append`, and `edit` to end it with a save): a run can then be shown while it is made. */
@@ -269,13 +270,13 @@ export class ApronTransport implements Transport {
 		if (!this.token) {
 			throw new Error("ApronTransport: APRON_TOKEN is not set. It is the one line of the bot's token file on the server (tokens/<id>); APRON_TOKEN_FILE can name that file instead.");
 		}
-		this.allowedUserIds = new Set(options.allowedUserIds.map((id) => id.trim()).filter(Boolean));
-		if (this.allowedUserIds.size === 0) {
-			throw new Error(
-				"ApronTransport: APRON_ALLOWED_USER_IDS is empty. The agent can run shell commands on this machine, so only the Apron user ids listed there may talk to it. " +
-					"Yours is your account's user_id on the server (on an aprond-tokens server: its entry in [tokens] id).",
-			);
-		}
+		this.allowedUserIds = allowlist(
+			options.allowedUserIds,
+			"ApronTransport",
+			"APRON_ALLOWED_USER_IDS",
+			"Apron user ids",
+			"Yours is your account's user_id on the server (on an aprond-tokens server: its entry in [tokens] id).",
+		);
 		this.roomIds = idList(options.roomIds.join(" "));
 		this.mirrorChatId = this.roomIds[0];
 		if (this.roomIds.length === 0) {
@@ -287,6 +288,11 @@ export class ApronTransport implements Transport {
 		this.fetcher = options.fetch ?? fetch;
 		this.typingIntervalMs = options.typingIntervalMs ?? (TYPING_SECONDS - 2) * 1000;
 		this.reconnectMs = options.reconnectMs ?? ((attempt) => Math.min(30_000, 1000 * 2 ** (attempt - 1)));
+		this.typing = new Typing(
+			this.typingIntervalMs,
+			(room_id) => void this.notify("activity", { room_id, typing: TYPING_SECONDS }),
+			(room_id) => void this.notify("activity", { room_id, typing: 0 }),
+		);
 	}
 
 	/**
@@ -618,11 +624,7 @@ export class ApronTransport implements Transport {
 
 	/** The inference turn is over: typing stops before delivery work (the voice upload), as on Discord. */
 	endTyping(chatId: string): void {
-		const state = this.typing.get(chatId);
-		if (!state || --state.waiting > 0) return;
-		clearInterval(state.timer);
-		this.typing.delete(chatId);
-		void this.notify("activity", { room_id: chatId, typing: 0 });
+		this.typing.end(chatId);
 	}
 
 	async stop(): Promise<void> {
@@ -632,7 +634,7 @@ export class ApronTransport implements Transport {
 		// A live message still open has no reply coming in this process: removed now, while the socket is up, so its trace is not left as text.
 		await Promise.all([...this.live].map(([chatId, open]) => this.abandon(chatId, open, "its run was unfinished at stop")));
 		for (const open of this.undropped.values()) open.abort.abort(); // nothing can remove them now; their text ends with this process
-		for (const chatId of [...this.typing.keys()]) this.endTyping(chatId); // one last "typing: 0" while the socket is open
+		this.typing.endAll(); // one last "typing: 0" while the socket is open
 		this.ready?.reject(new Error("Apron transport stopped"));
 		this.ready = null;
 		const socket = this.socket;
@@ -812,7 +814,7 @@ export class ApronTransport implements Transport {
 	/** One message, or one folded turn of missed ones, to the agent: typing shows until its turn ends. A note is only dropped off: nothing runs, so nothing shows. */
 	private handOver(message: InboundMessage): void {
 		const { chatId } = message;
-		if (!message.note) this.typingWhileWaiting(chatId);
+		if (!message.note) this.typing.start(chatId);
 		void this.onMessage!(message).catch((error) => {
 			this.endTyping(chatId); // send() never came
 			console.error("[apron] handler failed:", error);
@@ -825,7 +827,7 @@ export class ApronTransport implements Transport {
 		this.ready = null;
 		this.socket = null;
 		clearInterval(this.pingTimer);
-		for (const chatId of [...this.typing.keys()]) this.endTyping(chatId);
+		this.typing.endAll();
 		this.failPending();
 		ready?.reject(new Error(`could not connect to the Apron server at ${this.url}`));
 		if (this.stopped) return;
@@ -897,19 +899,5 @@ export class ApronTransport implements Transport {
 				await sleep(retry * 1000);
 			}
 		}
-	}
-
-	private typingWhileWaiting(chatId: string): void {
-		if (this.typingIntervalMs <= 0) return;
-		const state = this.typing.get(chatId);
-		if (state) {
-			state.waiting++;
-			return;
-		}
-		const tick = () => this.notify("activity", { room_id: chatId, typing: TYPING_SECONDS });
-		tick();
-		const timer = setInterval(tick, this.typingIntervalMs);
-		timer.unref();
-		this.typing.set(chatId, { waiting: 1, timer });
 	}
 }

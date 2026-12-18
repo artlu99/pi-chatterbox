@@ -39,7 +39,7 @@ Three layers: the unit tests, the end-to-end suite against fakes, and the smoke 
 
 ### Typecheck and unit tests
 
-- `bun run typecheck` (`tsc --noEmit`) and `bun run test` (198 tests; the two that read a key touch no network). `tsx` does not type-check, so a green start proves nothing about types. One test: `node --no-warnings --import tsx --test --test-name-pattern="Bearer" src/providers.test.ts`.
+- `bun run typecheck` (`tsc --noEmit`) and `bun run test` (205 tests; the two that read a key touch no network). `tsx` does not type-check, so a green start proves nothing about types. One test: `node --no-warnings --import tsx --test --test-name-pattern="Bearer" src/providers.test.ts`.
 - `skipLibCheck` stays on: pi-ai's generated `*.models.d.ts` do not type-check (upstream). Nothing to fix here.
 
 ### End to end, against fakes
@@ -106,7 +106,7 @@ Never exercised: Discord's rate limits (a 429, and how discord.js backs off — 
 
 Three tiers, cheapest first. Nothing in this repository's tests or smoke commands needs a real server, and none names one: every endpoint is an environment seam (`ZAI_ANTHROPIC_BASE_URL`, `DISCORD_API_BASE`, `APRON_URL`, `POCKET_TTS_URL`, `VENICE_BASE_URL`), and the rule is that no test or documented command ever carries a real address.
 
-1. **Fakes.** `bun run test` (198), `bun run test:e2e` (14 scenarios: the real `index.ts` against the fakes in `e2e/fakes.ts`, no network) and `bun run fakes` (the smoke tests above, and the bot by hand). Everything that is this code's own logic is proven here.
+1. **Fakes.** `bun run test` (205), `bun run test:e2e` (14 scenarios: the real `index.ts` against the fakes in `e2e/fakes.ts`, no network) and `bun run fakes` (the smoke tests above, and the bot by hand). Everything that is this code's own logic is proven here.
 2. **The real server software, run privately.** For a wire fact a fake cannot prove — live text on 2026-12-18, the request-id memory and the inclusive `after` on 2026-12-17 — run the real `aprond-tokens` on loopback with throwaway accounts. `e2e/aprond.private.toml` is the whole recipe and holds no secret (the server writes fresh tokens at each start); `e2e/aprond-say.mjs` speaks as the test user:
 
    ```bash
@@ -128,7 +128,7 @@ The suites drive the real `src/index.ts` against fakes, so the plumbing is verif
 
 Two dead ends, so that nobody walks into them again:
 
-- Packages installed with `pi install npm:…` (extensions of the interactive Pi coding agent) do not run here. This is a Pi **Durable** host with its own extension API; pi-durable has no bridge. Only packages exposing a Pi Durable entry point fit, as `pi-optchat/durable` does.
+- Packages installed with `pi install npm:…` (extensions of the interactive Pi coding agent) do not load into a pi-durable host by themselves: pi-durable has its own extension format (earendil-works/pi#10386). A bridge exists since 2026-11 — `@elflodge/pi-durable-extension-adapter` runs coding-agent extensions unchanged inside pi-durable conversations, on Pi's own loader in worker threads — but it brings the whole coding-agent package and needs the Harness opened with an explicit `settings.extensions` list. Not taken up: nothing here needs a coding-agent extension yet; spike it when one is wanted (see "The pi ecosystem" under References). Only packages exposing a Pi Durable entry point fit as they are, as `pi-optchat/durable` does.
 - Chat integrations were evaluated, don't redo it without new evidence. `@chat-adapter/discord` (Vercel Chat SDK) is well maintained but a poor fit: it drops a message that arrives while a handler is busy, truncates outgoing text at 2000 characters, requires the app's public key and a state adapter even for gateway-only use, and makes the privileged Message Content intent mandatory. `pi-durable-bot` ("Pots") is a complete alternative app on pi-durable, not a library, and needs Node 24.
 
 ## Wiring — order and identity matter
@@ -273,6 +273,8 @@ One sweep pass loops until the journal owes nothing new (2026-12-17): a pass fet
 
 First boot of the forwarder marks all prior replies delivered (cutover baseline — no stale flood); a corrupt cursor file fails the boot loudly rather than re-delivering everything.
 
+**Redaction** (`src/redact.ts`, since 2026-12-18 — Apron alone did it before, for two tokens). The agent has a shell and every credential is a file on its disk, so every credential this process was given by environment variable — a name ending in `_TOKEN`, `_API_KEY` or `_PRIVATE_KEY`, 12 characters or more — is cut from an answer before anything is made of it (the voice would otherwise speak it), from a notice, from a failed turn's error and from a run's trace, on every channel. By name, so a new channel or provider needs no change here. What only a channel knows stays its own: Apron still cuts its own token, which the server may rotate at sign-in. Pinned by `src/redact.test.ts` and the sweep test beside it.
+
 ### pi-durable gotchas
 
 `ConversationId` is a branded number; `settled.answer` is an already-committed `EntryId`, read with `conv.commit(tx => tx.entry(AssistantEntry, id))`; prompt sections render in registry install order and `agent.sections` ends with a keyed `instructions` section when `SYSTEM_PROMPT` is set; the coding tools add no prompt section, so the real order is persona → `optchat` → `instructions`.
@@ -348,11 +350,12 @@ The parallel provider (added 2026-12-16; API facts verified that day against doc
 
 - `discord.ts` is real: discord.js 14.28.1 is a dependency, imported statically inside that module, which `index.ts` loads dynamically so the CLI doesn't pay for it. The Telegram and Slack **template files were deleted 2026-12-17** (untested, and neither had the mandatory user allowlist — an accident away from anyone in the workspace driving shell); `CHANNEL` is `cli | discord | apron` (Apron since 2026-12-17). Their design lives on in `FUTURE_CONSIDERATIONS_FOR_MESSAGING_ADAPTERS.md` — build any new transport from that, access policy first. Never add `declare module "discord.js"` anywhere: an ambient declaration would turn every discord.js import into `any`.
 - **The user allowlist is mandatory.** The constructor throws without `DISCORD_ALLOWED_USER_IDS`, and `classify()` refuses everyone else. Keep it that way: whoever can message the agent can run shell commands here.
+- **What every channel needs is written once.** `allowlist()` and `idList()` (`src/transport/allow.ts`): each constructor calls the first with its variable's name and where a person finds their id, so a new channel cannot forget the mandatory check. `chunk()` (`src/text.ts`): a reply longer than the channel takes is split at the best boundary, the limit passed per channel. `Typing` (`src/transport/typing.ts`): a chat's typing signal, on from the message's arrival, sent again while the platform forgets it, off when the last turn in that chat ends — Apron's; Discord keeps its own bookkeeping because its reply send still ends typing as a fallback (its claims, below). Redaction is the core's (see Durable delivery).
 
 ### Discord
 
 - Least privilege by default: the privileged Message Content intent is requested only when `DISCORD_ALLOWED_CHANNEL_IDS` is set. Channel mode is the primary setup: the agent answers **every** message in those channels — a thread hanging off one counts too, `TextChannel.parentId` is its category and must not match — and ignores every other server channel, mentions included. Without a channel list it falls back to DMs + @mentions anywhere, which carry their content without the intent. Requested but not enabled in the Developer Portal, the gateway closes with 4014 and `login()` rejects with a **bare, uncoded** `Error("Used disallowed intents")` — `describe()` matches it by message (pinned by a test; verified end-to-end against a fake gateway that closes 4014) and turns it, like a bad token, into plain words.
-- discord.js 14.28 facts that cost a round trip each: there is no `Util.splitMessage` (not exported at all), so `chunk()` is ours and pinned by tests; error codes are on `DiscordjsErrorCodes`, not `ErrorCodes`; permission flags are `BigInt`; after `isTextBased()` the channel union still contains `PartialGroupDMChannel`, which has no `send` or `sendTyping` in the types, so narrow with `"send" in channel`.
+- discord.js 14.28 facts that cost a round trip each: there is no `Util.splitMessage` (not exported at all), so `chunk()` is ours (`src/text.ts`) and pinned by tests; error codes are on `DiscordjsErrorCodes`, not `ErrorCodes`; permission flags are `BigInt`; after `isTextBased()` the channel union still contains `PartialGroupDMChannel`, which has no `send` or `sendTyping` in the types, so narrow with `"send" in channel`.
 - Tests inject a `FakeClient` (an `EventEmitter` with `user`, `login`, `destroy`, `channels.fetch`) through `DiscordOptions.client`; the decision logic is in the pure `classify()`, `stripBotMention()` and `chunk()`.
 
 The typing indicator is started on the **message's** channel and ends **once per turn, when the inference turn ends**: the handler calls `transport.endTyping(chatId)` right after `agent.ask()` returns (2026-12-17, POLA — voice synthesis and delivery then run silent, the same point where a text-only reply's typing would stop).
@@ -385,7 +388,7 @@ Not the agent's: a reaction by anyone off the allowlist, and a reaction on anyon
 
 **Replay.** `missed()` is its half of the replay (see Wiring): after a dropped connection and after a restart alike, bounded and folded into a few turns; when the server's `history_log_id` shows it no longer keeps history back to the cursor (§4.3.3), it warns rather than answer as if nothing in between had gone missing.
 
-**Redaction.** Nothing the agent says can carry a credential out: `redact()` replaces its own token, and `DISCORD_BOT_TOKEN` — which its shell can read from `.env` (review) — with `[redacted]`, in a reply and in a run's trace alike; the agent has a shell and both are files on its disk (the Apron bot recipe's step 1).
+**Redaction** is the core's since 2026-12-18 (see Durable delivery). `redact()` here stays for what only this transport knows — its own token, which the server may rotate at sign-in, and `DISCORD_BOT_TOKEN` as before — and replaces each with `[redacted]`, in a reply and in a run's trace alike (the Apron bot recipe's step 1).
 
 **Delivery and request ids,** checked live against apron-go/11 (2026-12-17): a repeat of a post under its id with the same params returns the same `message_id` and is broadcast zero times; for an upload post it returns the same `write_url` until the audio is written and no `embeds` afterwards; the same id with other params is refused, so a retry must resend exactly the same request — and the server keeps those ids by **account**, across connections and across its own restarts.
 
@@ -437,3 +440,4 @@ The association is exact — only a delivery under the key the run settled with 
 - Both upstream packages are experimental and change API between releases; re-verify after a version bump.
 - `TODO.md`: the done and the open work, and the verification gaps.
 - `FUTURE_CONSIDERATIONS_FOR_MESSAGING_ADAPTERS.md`: what adopting a new chat platform would take, and in what order.
+- **The pi ecosystem** (looked at 2026-12-18; nearly all of it published in the preceding two months — read it, depend on it only with a pin and a test): nothing installs into the `Transport` seam. Worth reading before a channel is built: [Pi Pocket](https://github.com/TannerMidd/pi-pocket)'s Relay connectors (`src/server/extensions/pocket-relay/connectors/`, MIT — Telegram, Slack, Discord and Matrix on raw APIs, outbound-only, an owner id list, a cursor saved only once the event is durably written); `@aliou/pi-durable-channels` (a durable messaging layer for pi-durable hosts: durable sends, inbound dedupe, address bindings, admission cursors — an alternative core with per-address conversations and no mandatory allowlist, and its Slack adapter, raw Socket Mode with `ws` only, is not published); `@llblab/pi-telegram` (Telegram for the interactive coding agent: a paired owner, per-user allowlists, guest mode). Installable and official, on this stack's version: `@earendil-works/pi-mcp` (a standalone MCP client, stdio and Streamable HTTP) and `@earendil-works/pi-env` (the agent's tools on another machine over SSH, storage and credentials staying here). Community, all 0.x: `@howaboua/pi-durable-mcp`, `@howaboua/pi-durable-skills`, `@ai-ecoverse/pi-durable-extras` (`idleWatch`, `dreams`), `mavam/pi-agents` (named subagents), `@rwjblue/pi-durable-ui` (an attach-only TUI). Whole apps that overlap with this one: `pi-pocket` and `pi-durable-bot` (still an app, now on `@chat-adapter/*`).
