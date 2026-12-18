@@ -151,8 +151,10 @@ export const IMGN_MODELS: readonly string[] = IMGN_CATALOG.map((m) => m.id);
 
 /**
  * Neither provider documents per-model output caps; 8192 covers chat replies and summary lines.
- * Katana's pre-paid reserve grows with it above a floor of 10 credits ($0.052): at 8192, every
- * pinned model stays at that floor.
+ * pi-ai sends a model's own `maxTokens` whenever a caller names none, so this is what a turn
+ * asks for. Katana's pre-paid reserve grows with the cap above a floor of 10 credits ($0.052):
+ * at 8192 every pinned model stays at that floor. The summarizer names 16,384 of its own
+ * (src/summarize.ts) — $0.074 a call on glm-uncensored-latest-private.
  */
 const WALLET_MAX_TOKENS = 8192;
 

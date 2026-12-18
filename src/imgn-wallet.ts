@@ -30,7 +30,7 @@ export type PaymentAccept = {
 	payTo: string;
 	/** Atomic token units, as a decimal string. */
 	amount: string;
-	/** The USDC token's EIP-712 name and version, and the transfer method. */
+	/** The USDC token's EIP-712 name and version. */
 	extra: { name: string; version: string } & Record<string, unknown>;
 } & Record<string, unknown>;
 
@@ -86,6 +86,23 @@ export function baseAccept(requirements: PaymentRequirements): PaymentAccept {
  * The paid retry's `PAYMENT-SIGNATURE`: an x402 v2 envelope around an EIP-3009 authorization.
  * It signs the challenge's exact `amount`, and refuses one that differs from the top-up asked
  * for — the check that keeps a misquoted challenge from spending the wallet's money.
+ *
+ * Two things here are as the canonical client sends them, not as Katana's doc example shows
+ * them. Both were learned from the live API on 2026-12-18, with an unfunded wallet, so that
+ * nothing could be spent:
+ *
+ * - The authorization's numbers are decimal strings. Sent as numbers (Katana's example), the
+ *   facilitator answers `input does not contain the discriminator property "type"`: that is its
+ *   union of payload shapes failing to match the exact-EIP-3009 one and reporting the
+ *   batch-settlement member's complaint. An exact-EVM payload carries no `type`; it is told
+ *   apart by its signature.
+ * - The window opens at 0, not at now, so that a facilitator whose clock runs behind ours
+ *   cannot read it as starting in the future.
+ *
+ * With both as above, the facilitator behind Katana takes the envelope past its payload
+ * validation and fails only at the transfer — the step the published facilitator code reaches
+ * after it has accepted the signature, and all an unfunded wallet can show. Whether a funded
+ * one settles is runbooks/IMGN_X402.md, Stage 1.
  */
 export async function signTopUp(
 	wallet: Wallet,
@@ -96,13 +113,12 @@ export async function signTopUp(
 	if (Number(accept.amount) !== Math.round(expectedUsd * 1e6)) {
 		throw new Error(`imgnAI quoted ${(Number(accept.amount) / 1e6).toFixed(6)} USDC for a $${expectedUsd.toFixed(2)} top-up — not signing`);
 	}
-	const now = unixNow();
 	const authorization = {
 		from: wallet.address,
 		to: accept.payTo,
 		value: accept.amount,
-		validAfter: now,
-		validBefore: now + validForSeconds,
+		validAfter: "0",
+		validBefore: String(unixNow() + validForSeconds),
 		nonce: hexlify(randomBytes(32)),
 	};
 	const signature = await wallet.signTypedData(

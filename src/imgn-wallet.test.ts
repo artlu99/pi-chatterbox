@@ -91,10 +91,14 @@ test("signTopUp: an x402 v2 envelope around a valid EIP-3009 authorization for t
 	const envelope = JSON.parse(Buffer.from(header, "base64").toString("utf8"));
 	assert.equal(envelope.x402Version, 2);
 	assert.deepEqual(envelope.accepted, accept, "copied verbatim, extra and unknown fields included");
+	assert.deepEqual(Object.keys(envelope.payload).sort(), ["authorization", "signature"], "the published exact-EVM payload: it is told apart by its signature, and carries no `type`");
 	const authorization = envelope.payload.authorization;
 	assert.deepEqual([authorization.from, authorization.to, authorization.value], [wallet.address, accept.payTo, "5000000"]);
-	assert.ok(Math.abs(authorization.validAfter * 1000 - Date.now()) < 5_000, "valid from now");
-	assert.equal(authorization.validBefore - authorization.validAfter, 120);
+	// Decimal strings, as the canonical client sends them; the window opens at 0, so a facilitator
+	// whose clock runs behind ours cannot read it as starting in the future.
+	assert.deepEqual([typeof authorization.value, typeof authorization.validAfter, typeof authorization.validBefore], ["string", "string", "string"]);
+	assert.equal(authorization.validAfter, "0");
+	assert.ok(Math.abs(Number(authorization.validBefore) * 1000 - Date.now() - 120_000) < 5_000, "valid for the 120 seconds asked");
 	assert.match(authorization.nonce, /^0x[0-9a-f]{64}$/);
 	const domain = { name: accept.extra.name, version: accept.extra.version, chainId: 8453, verifyingContract: accept.asset };
 	assert.equal(verifyTypedData(domain, EIP3009_TYPES, authorization, envelope.payload.signature), wallet.address);
