@@ -10,8 +10,8 @@ restart, power cut — it finishes the job the next time it starts.
 
 Under the hood it is two small libraries — pi-durable (the journalled run
 harness) and pi-optchat (the memory) — glued together by this repo's few
-thousand lines of TypeScript. How they work is `AGENTS.md`'s business; this
-file is about what the thing *is* and how to live with it.
+thousand lines of TypeScript. How they work is `CONTRIBUTING.md`'s business;
+this file is about what the thing *is* and how to live with it.
 
 ## The ideas
 
@@ -86,21 +86,63 @@ that corrupts the conversation, so the guard here is deliberately paranoid.
     cp .env.example .env      # then fill in keys and your Discord user id
     ./node_modules/.bin/tsx src/index.ts
 
+`.env` is read by Node itself at start, and a real environment variable always
+wins over the file. A ` # comment` after an unquoted value is a comment, a
+quoted value keeps its `#`, and a repeated key takes its last value.
+
 For a terminal try-out without Discord: `CHANNEL=cli` — you get the same agent
 in your shell, plus two inspection commands: `/prompt` (what the model is
 told) and `/memory` (what it currently remembers).
 
-For the always-on setup, `deploy/pi-chatterbox@.service` runs it under systemd:
-it starts at boot, restarts after crashes, and waits out an in-flight reply
-before stopping. Multiple independent copies on one machine are supported —
-one systemd instance per checkout — but each must keep its own Discord
-channels, Apron rooms and user lists; two agents answering the same chat is loud and wrong.
+`CHANNEL` names one channel or several (`"discord,apron"`); unset, it is `cli`.
+
+`bun run start` is the same command in watch mode — a change under `src/`
+restarts the bot — for an interactive terminal only: its watcher also restarts
+on anything typed into it and outlives the script, so it fits neither
+`CHANNEL=cli` nor a piped one-shot. The files in `persona/` need no restart at
+all: they are read on every request.
+
+### As a service
+
+    sudo cp deploy/pi-chatterbox@.service /etc/systemd/system/
+    sudo sed -i "s/^User=.*/User=$(id -un)" /etc/systemd/system/pi-chatterbox@.service
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now pi-chatterbox@mybot    # one instance per checkout
+
+The unit runs the plain command above, never the watcher: a watcher restart on
+the bot's own `src/` edit once killed a reply mid-delivery. It starts at boot,
+restarts after crashes, and waits out an in-flight reply before stopping
+(`TimeoutStopSec=300`). A boot failure — bad token, refused profile lock, a
+config error — fails the unit, so a dead bot never looks `active`.
+
+- Logs: `journalctl -u pi-chatterbox -f`. When replies stop, read
+  `journalctl -u pi-chatterbox -n 50`, not only `systemctl status`.
+- An edit under `src/` applies on the next restart (`sudo systemctl restart
+  pi-chatterbox`); the bot restarts itself that way after its own edits.
+- At boot it shows *offline* until its memory view is ready (`memory: catching
+  up (N pending)…`, then `memory: ready in X s`). A silent boot means it
+  already was.
+- Secrets: on instabox the unit sources `/run/instabox/secrets/env` —
+  placeholder values that the outbound proxy swaps in transit — through a
+  shell, because systemd's `EnvironmentFile=` cannot parse its `export `
+  lines. Tokens that travel in a WebSocket frame (`DISCORD_BOT_TOKEN`,
+  `APRON_TOKEN`) cannot ride that proxy and stay in `.env`.
+
+Multiple independent copies on one machine are supported — one systemd instance
+per checkout — but each must keep its own Discord channels, Apron rooms and
+user lists; two agents answering the same chat is loud and wrong.
+`CONTRIBUTING.md` says what else is and is not isolated between copies.
 
 ## How to talk to it
 
 - Give it channels (`DISCORD_ALLOWED_CHANNEL_IDS`) and it answers **every**
   message in those channels — mention it or not; threads included. DMs always
   work. Every other channel in the server is ignored.
+- With channels configured the bot asks Discord for the privileged Message
+  Content intent; without them it needs only standard ones. Enable it in the
+  Developer Portal (the runbook shows where) or the bot exits at start and
+  says so in plain words. Reading reactions needs no Portal toggle and no
+  role permission.
 - **Apron, alongside Discord or instead of it.** The same agent answers in an
   [Apron](https://apron.chat) room: `CHANNEL=apron`, or `CHANNEL=discord,apron`
   for both at once. Set `APRON_URL`, the bot's `APRON_TOKEN` (or
@@ -116,6 +158,12 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   same way, with one limit: Discord only reports reactions on messages
   the bot still has in memory, so one on a reply from before its last
   restart is not seen.
+- On Apron you can watch it think: while a turn runs, one message from the bot
+  quotes yours and streams the model's reasoning, then becomes the reply —
+  voice included — with nothing of the reasoning left behind. A client too
+  old for live text shows only that message's first line, then the reply.
+  The reasoning is redacted like any reply, but anyone in the room can read
+  it while it streams.
 - The user allowlist is not a courtesy. The agent can run shell commands on the
   machine it lives on; whoever can message it can use the machine. Keep the
   list to yourself.
@@ -159,11 +207,25 @@ channels, Apron rooms and user lists; two agents answering the same chat is loud
   also exercised live against apron-go/11 (sign-in, posts, an MP3 voice upload,
   catch-up after a drop, a reaction on its own message); a long-lived real Discord session and a real wallet
   purchase remain the least-exercised paths.
+- **A channel that is down misses a reply.** With several channels, only the
+  channel a reply was asked on gets it retried; the other channel gets one
+  attempt, and a failure there is logged and let go.
+- **Voice that fails is text.** If the TTS service is down, erroring or
+  hanging, or the reply is not speakable, you get the text on every channel.
+  With `POCKET_TTS_URL` set and the service down, the bot still says at boot
+  that voice is on.
+- **The reasoning shown while it thinks is not private.** It is redacted like
+  any reply and replaced within seconds, but anyone in the room can read it
+  while it streams — and if the process is killed mid-turn, the last of it
+  stays behind as an ordinary message and the reply is posted separately
+  after the restart.
 
 ## Going deeper
 
-- `AGENTS.md` — the operator's manual: every subsystem, every measured
-  decision, every trap met the hard way. Start here before changing code.
+- `CONTRIBUTING.md` — the manual for anyone changing the code: commands, the
+  test suites and their fakes, every subsystem's wiring, and the measured
+  decisions and traps behind them. Read it before changing code.
+- `TODO.md` — what is done, what is open, and what is not verified yet.
 - `runbooks/` — the Discord token walkthrough, the voice server install, the
   wallet smoke test.
 - `FUTURE_CONSIDERATIONS_FOR_MESSAGING_ADAPTERS.md` — what adopting a second

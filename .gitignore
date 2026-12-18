@@ -7,6 +7,10 @@ workspace/
 # Voice-clone files live outside the repo (pocket-tts voices dir): a working-tree snapshot captured the old tensors/ once, 115 MB of .git
 *.safetensors
 tensors/
+
+# Machine-local agent notes: the manual lives in CONTRIBUTING.md, and a notes file
+# that names one machine's paths, units and accounts is not repo content
+/AGENTS.md
 # Editor swap and backup files: a harness snapshot once captured .env.swp — only its header, but a full one holds the file
 *.swp
 *.swo

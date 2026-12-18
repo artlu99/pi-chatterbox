@@ -26,7 +26,7 @@ so each new adapter is only the platform-specific remainder.
 ## The decision that shapes everything else: four doors, or one agent with four doors
 
 **A. One process per platform, each with its own profile.** Costs nothing new. Each platform
-is a separate agent with separate memory; the two-writer rule in `AGENTS.md` must be respected
+is a separate agent with separate memory; the two-writer rule in `CONTRIBUTING.md` must be respected
 (never point two processes at one profile — see the "two-writer guard" item in `TODO.md`).
 
 **B. One process hosting several transports over one profile.** One memory and one identity
