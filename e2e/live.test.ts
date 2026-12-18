@@ -215,7 +215,7 @@ test("e2e: two channels at once — a reply goes to Discord and Apron; a voice r
 		const [mirrored] = apron.posts;
 		assert.equal(mirrored!.roomId, APRON_ROOM);
 		assert.equal(mirrored!.replyTo, undefined, "a mirror carries the reply alone: it cannot quote another channel's message");
-		assert.match(mirrored!.requestId ?? "", /^a\d+$/, "the reply's key names it on the channel, so a redelivery would post once");
+		assert.match(mirrored!.requestId ?? "", /^a\d+\.[\w-]{12}$/, "the reply's key names it on the channel, finished with a digest of what it posts, so a redelivery would post once");
 		assert.deepEqual(mirrored!.body, { text: bothReply, format: "markdown" });
 
 		// Asked on Apron, answered there. This Discord runs in DM mode, so it has no channel to mirror to.
@@ -236,7 +236,7 @@ test("e2e: two channels at once — a reply goes to Discord and Apron; a voice r
 		assert.equal(apron.uploads[0]!.contentType, "audio/mpeg");
 		assert.ok(apron.uploads[0]!.bytes.subarray(0, 3).toString("latin1") === "ID3" || apron.uploads[0]!.bytes[0] === 0xff, "a real MP3 from ffmpeg");
 		assert.deepEqual(apron.posts[2], { requestId: apron.posts[2]!.requestId, roomId: APRON_ROOM, replyTo: undefined, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } }); // the audio, and no transcript beside it
-		assert.match(apron.posts[2]!.requestId ?? "", /^audio-a\d+$/, "the same reply's key, as its audio");
+		assert.match(apron.posts[2]!.requestId ?? "", /^audio-a\d+\.[\w-]{12}$/, "the same reply's key, finished with a digest of what it posts");
 		assert.deepEqual(tts.spoken, [spoken], "synthesized once for both");
 		assert.equal(discord.textMessages.length, 1, "no text duplicate on Discord either");
 		assert.deepEqual(apron.typing.filter((t) => t !== 0), [8], "typed while the Apron turn ran, and only then");

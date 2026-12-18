@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { wavToMp3 } from "../audio.js";
 import { reactionNote } from "../notes.js";
@@ -15,6 +15,8 @@ const OWN_MESSAGES_KEPT = 500;
 const AGENT = "pi-chatterbox";
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const idList = (value: string | undefined): string[] => (value ?? "").split(/[,\s]+/).filter(Boolean);
+/** What a named request is for: twelve characters of SHA-256 over its method, its params, and anything else that makes it this operation. */
+const digest = (method: string, params: unknown, words: string): string => createHash("sha256").update(JSON.stringify([method, params, words])).digest("base64url").slice(0, 12);
 
 /** The piece of a WebSocket the transport uses; tests inject a fake. */
 export interface ApronSocket {
@@ -322,7 +324,7 @@ export class ApronTransport implements Transport {
 	 * The post's request id comes from the reply's key, and the server answers a repeat of it with the
 	 * message it already made (checked on apron-go/11, 2026-12-17): the same write URL while the audio
 	 * is still pending, and no `embeds` once the message is settled. So a reply redelivered after a
-	 * crash posts once. A repeat must carry exactly the same params, or the server refuses the id.
+	 * crash posts once. A repeat is the same request to the byte, so it carries the same id (`request`).
 	 */
 	async deliver(chatId: string, reply: OutboundReply): Promise<void> {
 		const { text, audio, key } = reply;
@@ -341,7 +343,7 @@ export class ApronTransport implements Transport {
 		} catch (error) {
 			console.error("[apron] MP3 encoding failed, uploading the WAV as it is:", error instanceof Error ? error.message : error);
 		}
-		const posted = await this.request<PostResult>("message", { ...this.addressing(chatId, reply), body: { embeds: [{ kind: "upload", title: name }] } }, key && `audio-${key}`);
+		const posted = await this.request<PostResult>("message", { ...this.addressing(chatId, reply), body: { embeds: [{ kind: "upload", title: name }] } }, key && `audio-${key}`, text);
 		this.own(posted.message_id, text); // the room never sees this text, so no echo of the post can tell what was said
 		const writeUrl = posted.embeds?.[0]?.write_url;
 		if (!writeUrl) {
@@ -678,13 +680,24 @@ export class ApronTransport implements Transport {
 
 	/**
 	 * A request that waits out a rate limit: the same id, method and params go out again after `retry_after`.
-	 * The id is random unless the caller names the operation — a reply's key — so a repeat of it is recognised.
+	 *
+	 * An id the caller passes names an operation — a reply's key — and is finished with a digest of
+	 * what the request is for: its method, its params and `words`. A reply redelivered is the same
+	 * request, so it keeps its id and the server answers it from the message it already made. Anything
+	 * else under that name is another operation and takes another id, as the protocol requires of a
+	 * new one (§1.2): a recreated profile's journal starts its keys again from `a11`, and the server
+	 * remembers the old ones by account — across connections, and across its own restarts.
+	 *
+	 * `words` is the reply's text for a post whose params do not carry it — an audio post, whose
+	 * words travel in the upload. Without it two different replies under one key would be one request
+	 * to the server, and the second would be answered as already posted and never go out.
 	 */
-	private async request<T = Record<string, never>>(method: string, params: unknown, id: string = randomUUID()): Promise<T> {
-		// Random by default, one per operation: the server keeps each user's latest ids across connections and refuses a reused one.
+	private async request<T = Record<string, never>>(method: string, params: unknown, id?: string, words = ""): Promise<T> {
+		// One id per call, named or random: the server keeps each user's latest ids across connections and refuses a reused one.
+		const name = id ? `${id}.${digest(method, params, words)}` : randomUUID();
 		for (;;) {
 			try {
-				return await this.call<T>(method, params, id);
+				return await this.call<T>(method, params, name);
 			} catch (error) {
 				const retry = (error as ServerError).data?.retry_after;
 				if ((error as ServerError).code !== RETRY_AFTER || !retry) throw error;

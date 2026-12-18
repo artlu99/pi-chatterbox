@@ -402,7 +402,7 @@ test("transport: a reply with audio is one message — an upload embed, then the
 		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487", replyTo: "1797550178580" });
 		const posts = h.server.sockets[0]!.requests("message");
 		assert.equal(posts.length, 1, "one message: the audio, and no transcript beside it");
-		assert.equal(posts[0]!.id, "audio-a487");
+		assert.match(posts[0]!.id ?? "", /^audio-a487\.[\w-]{12}$/, "the reply's key, finished with a digest of what it posts");
 		assert.deepEqual(posts[0]!.params, { room_id: "general", reply_to: { message_id: "1797550178580" }, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } });
 		assert.deepEqual(h.server.uploads, [{ url: "http://apron.fake/write/1", contentType: "audio/mpeg", bytes: "MP3DATA" }]);
 		await h.transport.stop();
@@ -425,7 +425,10 @@ test("transport: a redelivered reply posts once — the server answers a repeat 
 		assert.equal(h.server.made.size, 1);
 		await h.transport.stop();
 
-		// The first attempt died before the write: the repeat gets the same write URL and finishes the job.
+		// The repeat is the same request to the byte, so it carries the whole of the first post's id.
+	assert.equal(h.server.sockets[0]!.requests("message")[0]!.id, h.server.sockets[0]!.requests("message")[1]!.id);
+
+	// The first attempt died before the write: the repeat gets the same write URL and finishes the job.
 		const died = fakeApron();
 		let firstAttempt = true;
 		const dyingFetcher: typeof fetch = async (input, init) => {
@@ -450,7 +453,7 @@ test("transport: a redelivered reply posts once — the server answers a repeat 
 		await assert.rejects(h3.transport.deliver("general", reply), /connection lost/);
 		await h3.transport.deliver("general", reply);
 		assert.deepEqual(
-			h3.server.sockets[0]!.requests("message").map((r) => [r.id, r.params?.message_id, (r.params?.body as { text?: string } | undefined)?.text]),
+			h3.server.sockets[0]!.requests("message").map((r) => [r.id?.split(".")[0], r.params?.message_id, (r.params?.body as { text?: string } | undefined)?.text]), // the key each id names
 			[
 				["audio-a487", undefined, undefined],
 				["audio-a487", undefined, undefined],
@@ -488,7 +491,7 @@ test("transport: a server that cannot edit gets the text as its own message firs
 		await h.start();
 		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487" });
 		// Never the other way round: a crash between the two must leave a stray empty message, not a lost reply.
-		assert.deepEqual(h.server.sockets[0]!.requests("message").map((r) => r.id), ["audio-a487", "text-a487", "a487", "drop-a487"]);
+		assert.deepEqual(h.server.sockets[0]!.requests("message").map((r) => r.id?.split(".")[0]), ["audio-a487", "text-a487", "a487", "drop-a487"], "the key each id names");
 		await h.transport.stop();
 	} finally {
 		undo();
@@ -525,13 +528,35 @@ test("transport: a redelivered reply whose empty post was removed on purpose is 
 		await h.start();
 		await h.transport.deliver("general", reply); // the text went out, then the empty post was removed
 		await h.transport.deliver("general", reply); // as after a crash before the cursor moved
-		assert.deepEqual(
-			h.server.sockets[0]!.requests("message").map((r) => r.id),
-			["audio-a487", "text-a487", "a487", "drop-a487", "audio-a487"],
-			"the repeat was answered and posted nothing, saved nothing",
-		);
+		const requests = h.server.sockets[0]!.requests("message");
+		assert.deepEqual(requests.map((r) => r.id?.split(".")[0]), ["audio-a487", "text-a487", "a487", "drop-a487", "audio-a487"], "the key each id names: the repeat was answered, and posted and saved nothing");
+		assert.equal(requests[4]!.id, requests[0]!.id, "and it carries the first post's whole id");
 		assert.equal([...h.server.made.values()].filter((p) => p.text !== undefined).length, 1, "the text exists once");
 		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("transport: a recreated profile's journal starts its keys again — the same key posting something else is a new operation with a new id, not a refused repeat", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const server = fakeApron(); // one server, one account: it remembers the ids of everything ever posted to it
+		const before = harness({ server });
+		await before.start();
+		await before.transport.deliver("general", { text: "what the earlier profile said", audio: wav(), key: "a487" }); // the fake's first post
+		await before.transport.stop();
+
+		// The profile is recreated on the same account. Its first reply carries the same key, and says something else.
+		const after = harness({ server });
+		await after.start();
+		await after.transport.deliver("general", { text: "what the new profile said", audio: wav(), key: "a487" }); // was refused: "already used for another operation"
+		assert.equal(server.uploads.length, 2, "both voice messages went up, as audio — the second did not have to fall back to text");
+		const [first, second] = server.sockets.map((socket) => socket.requests("message")[0]!.id);
+		assert.match(first ?? "", /^audio-a487\.[\w-]{12}$/);
+		assert.match(second ?? "", /^audio-a487\.[\w-]{12}$/);
+		assert.notEqual(first, second, "the key names the operation; its digest tells the two apart");
+		await after.transport.stop();
 	} finally {
 		undo();
 	}
@@ -555,7 +580,7 @@ test("transport: a reply quotes the one message of this channel it answers — n
 	await h.transport.send("general", "three");
 	const sends = h.server.sockets[0]!.requests("message");
 	assert.deepEqual(
-		sends.slice(0, 2).map((r) => [r.id, r.params?.reply_to]),
+		sends.slice(0, 2).map((r) => [r.id?.split(".")[0], r.params?.reply_to]), // the key each id names
 		[
 			["a1", { message_id: "1797550178580" }],
 			["a2", undefined],
