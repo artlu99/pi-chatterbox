@@ -103,7 +103,7 @@ export class FakeModelServer {
 	/** The reply for a summarizer request (cut to 512 bytes by asLine in production). */
 	summaryReply = "MEM-LINE user exchange noted";
 
-	constructor() {
+	constructor(private readonly options: { refuseKey?: boolean } = {}) {
 		this.server = createServer((req, res) => void this.handle(req, res));
 	}
 
@@ -119,6 +119,7 @@ export class FakeModelServer {
 	}
 
 	private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		if (this.options.refuseKey) return json(res, 401, { error: { message: "token expired or incorrect" } }); // the real endpoint's answer to a key it does not know (read off the wire, 2026-12-16)
 		const body = JSON.parse((await readBody(req)).toString("utf8") || "{}") as {
 			system?: Array<{ text?: string }>;
 		};
@@ -204,7 +205,7 @@ export class FakeDiscord {
 	private sockets: Array<{ ws: WebSocket; seq: number }> = [];
 	private messageCounter = 1_000_000;
 
-	constructor() {
+	constructor(private readonly options: { refuseToken?: boolean } = {}) {
 		this.server = createServer((req, res) => void this.handle(req, res));
 		this.server.on("upgrade", (req, socket, head) => {
 			this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req));
@@ -294,6 +295,7 @@ export class FakeDiscord {
 		const path = new URL(req.url ?? "/", "http://localhost").pathname.replace(/^\/v\d+/, "");
 		this.requests.push({ method: req.method ?? "", path });
 		if (req.method === "GET" && path === "/gateway/bot") {
+			if (this.options.refuseToken) return json(res, 401, { message: "401: Unauthorized", code: 0 }); // the real API's answer to a token it does not know
 			return json(res, 200, {
 				url: `ws://127.0.0.1:${this.port}`,
 				shards: 1,
@@ -385,14 +387,17 @@ export class FakeApron {
 	/** The log's newest position, as `latest_log_id` reports it. */
 	latestLogId = Date.now();
 	private readonly liveText: boolean;
+	/** Whether sign-in is refused, as aprond refuses a token it does not know (seen live, 2026-12-17). */
+	private readonly denyTokens: boolean;
 	/** Each live text's open writer, by message id: a save or a delete of that message answers it. */
 	private readonly liveWriters = new Map<string, () => void>();
 	private readonly wss = new WebSocketServer({ noServer: true });
 	private socket: WebSocket | null = null;
 	private counter = 1_000;
 
-	constructor(options: { liveText?: boolean } = {}) {
+	constructor(options: { liveText?: boolean; denyTokens?: boolean } = {}) {
 		this.liveText = options.liveText ?? false;
+		this.denyTokens = options.denyTokens ?? false;
 		this.server = createServer((req, res) => void this.handle(req, res));
 		this.server.on("upgrade", (req, socket, head) => this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req)));
 		this.wss.on("connection", (ws) => {
@@ -406,6 +411,7 @@ export class FakeApron {
 				};
 				const reply = (result: unknown) => ws.send(JSON.stringify({ id: frame.id, result }));
 				if (frame.method === "auth") {
+					if (this.denyTokens) return ws.send(JSON.stringify({ id: frame.id, error: { code: -32001, message: "Session expired; sign in again" } }));
 					this.signIns++;
 					reply({ you: { user_id: APRON_BOT_ID, name: "Juno" } });
 				} else if (frame.method === "room_join") reply({});
