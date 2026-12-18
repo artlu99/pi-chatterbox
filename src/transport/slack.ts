@@ -203,6 +203,8 @@ export class SlackTransport implements Transport {
 	private stopped = false;
 	/** Whether a reply still goes out with its `markdown` block: the first workspace to refuse one turns it off for good. */
 	private markdown = true;
+	/** Message ids handed over in this process: an @mention arrives twice — as `message` and as `app_mention`, same channel and ts — and is answered once per process. Across restarts the journal dedupes. */
+	private readonly handed = new Set<string>();
 	/** So two lost sockets cannot open two replacements: only one reconnect runs at a time. */
 	private reconnecting = false;
 
@@ -298,8 +300,7 @@ export class SlackTransport implements Transport {
 		const why = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 		try {
 			const mp3 = await wavToMp3(reply.audio.data);
-			const file = await this.upload(mp3, "reply.mp3", "Voice reply");
-			await this.post({ ...this.address(chatId), files: [{ id: file }] });
+			await this.upload(mp3, "reply.mp3", "Voice reply", this.address(chatId));
 		} catch (error) {
 			console.error(`[slack] the audio reply was not sent (${why(error)}); sending the text`);
 			await this.send(chatId, reply.text);
@@ -412,6 +413,8 @@ export class SlackTransport implements Transport {
 			if (verdict.reason === "user not allowed") console.warn(`[slack] ignored ${event.user} in ${event.channel}: not in SLACK_ALLOWED_USER_IDS`);
 			return;
 		}
+		if (this.handed.has(verdict.message.messageId)) return;
+		this.handed.add(verdict.message.messageId);
 		void this.onMessage(verdict.message).catch((error) => console.error("[slack] handler failed:", error));
 	}
 
@@ -471,9 +474,11 @@ export class SlackTransport implements Transport {
 
 	/**
 	 * A file for Slack, in its three steps: an upload address, the bytes there (the address is signed
-	 * for this one file and needs no token), then completion. It shows only once a message names it.
+	 * for this one file and needs no token), then completion — which is also the sharing, `channel_id`
+	 * and the thread putting it in its place with nothing beside it. A post naming a file alone is
+	 * refused `no_text` by the real API unless it also carries text (seen live, 2026-12-18).
 	 */
-	private async upload(bytes: Uint8Array, name: string, title: string): Promise<string> {
+	private async upload(bytes: Uint8Array, name: string, title: string, to: { channel: string; thread_ts?: string }): Promise<void> {
 		const { upload_url, file_id } = await this.call<{ upload_url?: string; file_id?: string }>("files.getUploadURLExternal", { filename: name, length: bytes.length });
 		if (!upload_url || !file_id) throw new SlackError("Slack gave no upload address for the file", "files.getUploadURLExternal");
 		let response: Response;
@@ -483,8 +488,7 @@ export class SlackTransport implements Transport {
 			throw new SlackError("Slack's file host did not answer", "upload");
 		}
 		if (!response.ok) throw new SlackError(`Slack's file host answered HTTP ${response.status}`, "upload");
-		await this.call("files.completeUploadExternal", { files: [{ id: file_id, title }] });
-		return file_id;
+		await this.call("files.completeUploadExternal", { files: [{ id: file_id, title }], channel_id: to.channel, ...(to.thread_ts ? { thread_ts: to.thread_ts } : {}) });
 	}
 
 	/**

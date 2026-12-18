@@ -225,8 +225,9 @@ processes outright.
   Apron transport was also exercised live against apron-go/11 (sign-in,
   posts, an MP3 voice upload, catch-up after a drop, a reaction on its own
   message); a long-lived real Discord session and a real wallet purchase
-  remain the least-exercised paths. Telegram has been live since
-  2026-12-18 — DMs and voice notes; Slack has only ever talked to its fakes.
+  remain the least-exercised paths. Telegram and Slack are both live since
+  2026-12-18 — Telegram with voice notes, Slack answering @mentions as text
+  while its voice shape is re-tested after a real-API refusal.
 - **A channel that is down misses a reply.** With several channels, only the
   channel a reply was asked on gets it retried; the other channel gets one
   attempt, and a failure there is logged and let go.

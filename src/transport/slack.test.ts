@@ -296,7 +296,7 @@ test("transport: a reply lands where the question was asked — in its thread, o
 	assert.equal(h.transport.mirrorChatId, CHANNEL);
 	await running(h, async () => {
 		h.server.event(channelMessage("in a thread", { thread_ts: "1700000000.000001" }));
-		h.server.event(channelMessage("top-level"));
+		h.server.event(channelMessage("top-level", { ts: "1700000000.000201" }));
 		await until("both messages", () => h.received.length === 2);
 		assert.deepEqual(
 			h.received.map((m) => m.chatId),
@@ -329,29 +329,27 @@ test("transport: a long reply is split under the markdown block's limit, in orde
 	);
 });
 
-test("transport: a reply with audio is an MP3 file in Slack's three steps — and no text beside it; a refused upload sends the text instead", async () => {
+test("transport: a reply with audio is an MP3 file in Slack's three steps, shared at completion with no text beside it; a refused upload sends the text instead", async () => {
 	const h = harness();
 	const remove = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
 	const errors: string[] = [];
 	const saved = console.error;
 	try {
-		await running(h, async () => {
-			await h.transport.deliver(DM, { text: "spoken words", audio: { data: wavOf(1), mimeType: "audio/wav", name: "reply.wav" } });
-			assert.equal("text" in h.server.posted[0]!, false, "voice-first: no text beside the file");
-		});
+		await running(h, () => h.transport.deliver(DM, { text: "spoken words", audio: { data: wavOf(1), mimeType: "audio/wav", name: "reply.wav" } }));
 	} finally {
 		remove();
 	}
+	// Completion is the sharing: the file goes to its channel with nothing beside it, and no message is posted.
 	assert.deepEqual(
 		h.server.calls.map((c) => [c.method, c.params, c.contentType]),
 		[
 			["auth.test", {}, "application/json; charset=utf-8"],
 			["apps.connections.open", {}, "application/json; charset=utf-8"],
 			["files.getUploadURLExternal", { filename: "reply.mp3", length: "7" }, "application/x-www-form-urlencoded"],
-			["files.completeUploadExternal", { files: '[{"id":"F000001","title":"Voice reply"}]' }, "application/x-www-form-urlencoded"],
-			["chat.postMessage", { channel: DM, files: [{ id: "F000001" }] }, "application/json; charset=utf-8"],
+			["files.completeUploadExternal", { files: '[{"id":"F000001","title":"Voice reply"}]', channel_id: DM }, "application/x-www-form-urlencoded"],
 		],
 	);
+	assert.deepEqual(h.server.posted, [], "no chat.postMessage at all: a files-only post is refused no_text by the real API");
 	assert.deepEqual(h.server.uploads, [{ url: "https://files.slack.com/upload/F000001", type: "audio/mpeg", bytes: Buffer.from("MP3DATA") }]);
 
 	// A file host that refuses the bytes: the text stands in, as on Apron.
@@ -366,6 +364,17 @@ test("transport: a reply with audio is an MP3 file in Slack's three steps — an
 	}
 	assert.equal(refusing.server.posted[0]!.text, "spoken words");
 	assert.match(errors[0]!, /the audio reply was not sent \(Slack's file host answered HTTP 403\)/);
+});
+
+test("transport: an @mention arrives twice — as message and as app_mention — and is handed over once", async () => {
+	const h = harness();
+	await running(h, async () => {
+		h.server.event(channelMessage(`<@${BOT}> once`, { ts: "1700000000.000300" }));
+		h.server.event(channelMessage(`<@${BOT}> once`, { type: "app_mention", ts: "1700000000.000300" }));
+		await until("the one turn", () => h.received.length === 1);
+		await sleep(30);
+		assert.equal(h.received.length, 1, "the same channel and ts is one message, wherever Slack names it from");
+	});
 });
 
 test("transport: a workspace that refuses the markdown block gets plain text — for that reply, and from then on", async () => {

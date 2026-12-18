@@ -685,6 +685,8 @@ export class FakeSlack {
 	readonly server: Server;
 	readonly port!: number;
 	readonly posted: Array<{ channel: string; thread_ts?: string; text?: string; blocks?: unknown; files?: Array<{ id: string }> }> = [];
+	/** Each `files.completeUploadExternal`, as far as sharing goes: where the file was shared, if anywhere. */
+	readonly completions: Array<{ channel_id?: string; thread_ts?: string; files: string[] }> = [];
 	readonly uploads: Array<{ contentType: string; bytes: Buffer }> = [];
 	/** The envelopes the bot acknowledged, in order. */
 	readonly acked: string[] = [];
@@ -795,6 +797,11 @@ export class FakeSlack {
 			case "files.completeUploadExternal": {
 				const list = JSON.parse(String(body.files ?? "[]")) as Array<{ id: string }>;
 				if (!list.length) return json(res, 200, { ok: false, error: "invalid_arguments" });
+				this.completions.push({
+					...(body.channel_id ? { channel_id: String(body.channel_id) } : {}),
+					...(body.thread_ts ? { thread_ts: String(body.thread_ts) } : {}),
+					files: list.map((file) => file.id),
+				});
 				return json(res, 200, { ok: true, files: list.map((file) => ({ id: file.id })) });
 			}
 			default:
