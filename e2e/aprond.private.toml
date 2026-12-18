@@ -1,7 +1,7 @@
 # A private Apron server for wire tests: the real aprond-tokens, on loopback, with throwaway
 # accounts and throwaway state. Nothing here is a secret — the server writes a fresh token into
 # tokens/<id> at each start. When a fake cannot prove something (a wire fact, the web client), this
-# stands in for the live server. AGENTS.md, "Testing without real servers".
+# stands in for the live server. CONTRIBUTING.md, "Testing without real servers".
 #
 #   mkdir -p /tmp/aprond-private && cd /tmp/aprond-private        # the paths below are relative to here
 #   /path/to/aprond-tokens --config /path/to/pi-chatterbox/e2e/aprond.private.toml
