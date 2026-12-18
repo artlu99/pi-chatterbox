@@ -52,7 +52,7 @@ not as configuration to optimize.
 ### Two model pairs, and a privacy switch
 
 There is a **standard pair** (conversation model + summary model, on Z.ai's
-flat-rate Coding Plan) and a **private pair** (on Venice.ai, paid per use from
+flat-rate Coding Plan) and a **private pair** (on Venice.ai or imgnAI, paid per use from
 a prepaid crypto wallet). Which pair answers the next message is decided by the
 existence of one file, `.private`, next to the config: touch it, and the next
 conversation turn already runs privately (a message queued behind a long
@@ -73,7 +73,7 @@ that corrupts the conversation, so the guard here is deliberately paranoid.
 - **Discord** — a bot token and your Discord user id. The Developer Portal
   walkthrough (toggles, intents, invite link) is `runbooks/DISCORD_BOT_TOKEN.md`.
 - **A model** — a Z.ai Coding Plan key for the standard pair, and/or a
-  Venice.ai API key or funded wallet for the private pair. Both live in `.env`
+  Venice.ai or imgnAI API key or funded wallet for the private pair. Both live in `.env`
   (start from `.env.example`; every variable it mentions is documented there).
 - **Node 26+** to run, **Bun** to install packages.
 - **Voice (optional)** — the PocketTTS service and ffmpeg; setup in
