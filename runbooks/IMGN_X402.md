@@ -111,8 +111,13 @@ only when both read as above.
 
 ## Stage 1 — $1: the first real top-up
 
-**Never run yet (2026-12-18).** What it settles: that a funded wallet's transfer settles at all,
-how long it takes (the client waits up to 60 s for the credit to show), and a real completion.
+**First run: 2026-12-19, passed.** The wallet held no Katana balance; the bot ran from the
+terminal exactly as below, and the dance went end to end on the real API: 402, discovery, a
+signed $1 EIP-3009 payment settled on-chain by Coinbase's facilitator (`0xce6d2f5e…ffcf26`), the
+credit visible to the balance route within ~150 ms, the same request retried, and a valid turn.
+The turn billed **$0.00052** — the $0.052 reserve held, $0.05148 refunded about two seconds later
+("actual usage below reserve"), the floor of 0.1 credits. Balance after: $0.99948. To rerun (each
+drain costs one top-up; 3 per process):
 
 1. Put the key in `.env` as `IMGN_X402_PRIVATE_KEY=0x…` (not on the command line), then fund the
    wallet with $1–2 of native USDC on Base.
@@ -139,7 +144,7 @@ How to read a failure — each one reaches the chat in plain words, and nothing 
 | The chat says | It means | Do |
 | --- | --- | --- |
 | `imgnAI refused the top-up payment (HTTP 402: … failed to unpack result …)` with a **funded** wallet | the transfer could not be simulated | Check the wallet holds *native* USDC on Base, not USDC.e or funds on another chain. |
-| `… failed to unpack result …` or `FiatTokenV2: invalid signature` with native USDC present | not explained yet — see the note below | Report it; nothing was lost. |
+| `… failed to unpack result …` or `FiatTokenV2: invalid signature` with native USDC present | see the note below | Nothing was lost; check the balance on a block explorer. | |
 | `the imgnAI top-up for 0x… has not landed yet — retry the message in a moment` | the credit did not show within 60 s | Check the balance; if it has landed by then, the next message is a funded turn. |
 | `… still refuses paid requests after a top-up — check the wallet on Base` | the retry met a 402 after a top-up | Check the balance and the transactions route. |
 
@@ -148,12 +153,13 @@ only the first should ever be needed.
 
 ## A note for Stage 1, if it fails oddly
 
-On 2026-12-18, through the public Base RPC reachable from the dev box, the `ecrecover` precompile
-recovered the throwaway wallet from the client's digest and signature — while USDC's own `permit`
-and `transferWithAuthorization` simulations rejected that same signature, with a domain separator
-equal to the contract's `DOMAIN_SEPARATOR()`. That contradicts the contract's published source,
-so those two simulation answers were not trusted, and it is recorded here because Stage 1 is what
-settles it. If Stage 1 fails with `FiatTokenV2: invalid signature`, start from this paragraph.
+**Resolved by the 2026-12-19 run.** The day before, through the public Base RPC reachable from
+the dev box, the `ecrecover` precompile recovered the throwaway wallet from the client's digest
+and signature — while USDC's own `permit` and `transferWithAuthorization` simulations rejected
+that same signature, with a domain separator equal to the contract's `DOMAIN_SEPARATOR()`. Stage
+1 then settled on-chain anyway: the real contract accepts the signature, and those two simulation
+answers from that RPC were not to be trusted. If a future run fails with `FiatTokenV2: invalid
+signature`, re-check the wallet's balance on a block explorer before believing it.
 
 ## Pass/fail summary
 
