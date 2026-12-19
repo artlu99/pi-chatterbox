@@ -141,7 +141,11 @@ export const IMGN_TOPUP_ENV = "IMGN_X402_TOPUP_USD";
 export const IMGN_TOPUP_DEFAULT_USD = 1;
 
 const IMGN_CATALOG = [
-	// Conversation: uncensored and in-house.
+	// Conversation, uncensored and in-house. The first entry is the pick: it stands in for
+	// Venice's uncensored heretic GLM (`olafangensan-glm-4.7-flash-heretic`, $0.07/$0.40 there)
+	// at Venice's own price, with 1M of context to its 200K; A3B = 3B active parameters, which is
+	// the "flash" in fast. The GLM-named uncensored one below is the like-for-like brand at about
+	// 20× the price — kept for when brand beats cost. Checked 2026-12-19; prices drift.
 	{ id: "qwen4-35b-a3b-uncensored-private", name: "Qwen4 35B A3B Uncensored (TEE Private)", contextWindow: 1_048_576, cost: { input: 0.0618, output: 0.3708, cacheRead: 0 } },
 	{ id: "gemma-4-26b-a4b-uncensored-private", name: "Gemma 4 26B A4B Uncensored (TEE Private)", contextWindow: 262_144, cost: { input: 0.1545, output: 0.721, cacheRead: 0 } },
 	{ id: "glm-uncensored-latest-private", name: "GLM Uncensored Latest (TEE Private)", contextWindow: 1_048_576, cost: { input: 1.442, output: 4.532, cacheRead: 0 } },
