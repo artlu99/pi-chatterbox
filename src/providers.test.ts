@@ -322,18 +322,18 @@ test("a malformed imgnAI wallet key fails provider construction, naming its own 
 	assert.throws(() => imgnProvider({ [IMGN_X402_KEY_ENV]: `0x${"zz".repeat(32)}` }), /IMGN_X402_PRIVATE_KEY must be/);
 });
 
-test("imgnAI's top-up knob parses like venice's, from its own variable", () => {
-	assert.equal(imgnTopUpUsd({}), 5);
-	assert.equal(imgnTopUpUsd({ [VENICE_TOPUP_ENV]: "0" }), 5, "venice's knob does not reach imgnAI");
+test("imgnAI's top-up knob parses like venice's, with its own $1 default", () => {
+	assert.equal(imgnTopUpUsd({}), 1);
+	assert.equal(imgnTopUpUsd({ [VENICE_TOPUP_ENV]: "0" }), 1, "venice's knob does not reach imgnAI");
 	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "0" }), 0);
-	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "1" }), 1);
-	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "garbage" }), 5);
+	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "5" }), 5);
+	assert.equal(imgnTopUpUsd({ [IMGN_TOPUP_ENV]: "garbage" }), 1);
 });
 
 test("describeImgn names the mode and the armed spending", async () => {
 	assert.match(await describeImgn({}), /no credential set — set IMGN_API_KEY or IMGN_X402_PRIVATE_KEY/);
 	assert.equal(await describeImgn({ [IMGN_API_KEY_ENV]: "k" }), "imgn: API key mode");
-	assert.match(await describeImgn({ [IMGN_X402_KEY_ENV]: WALLET_KEY }), /^imgn: wallet 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A on Base; top-up \$5\.00 up to 3× per process$/);
+	assert.match(await describeImgn({ [IMGN_X402_KEY_ENV]: WALLET_KEY }), /^imgn: wallet 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A on Base; top-up \$1\.00 up to 3× per process$/);
 	assert.match(await describeImgn({ [IMGN_X402_KEY_ENV]: WALLET_KEY, [IMGN_TOPUP_ENV]: "0" }), /top-up disabled \(IMGN_X402_TOPUP_USD=0\)/);
 });
 

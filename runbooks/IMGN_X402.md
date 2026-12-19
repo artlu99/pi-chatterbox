@@ -33,8 +33,8 @@ stream. No account or wallet linking is needed.
 - For Stage 1 only: **USDC, native, on the Base network** (`0x8335…2913`) in that wallet — $1–2.
   Not USDC.e, not another chain. No ETH needed: Coinbase settles, and Base gas is not charged in
   USDC.
-- `IMGN_X402_TOPUP_USD` arms the dance (default $5, up to 3× per process; `0` disables). Use `1`
-  for a first run: the most one process can then spend is $3.
+- `IMGN_X402_TOPUP_USD` arms the dance (default $1 — Katana accepted a $1 top-up; up to 3× per
+  process; `0` disables). The most one process can then spend is $3.
 - The balance on Katana is its own: a wallet funded on Venice starts at zero here.
 
 ## Stage 0 — free: the proof, the de-streamed body and the 402 (throwaway key)

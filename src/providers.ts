@@ -87,6 +87,8 @@ export interface WalletProviderDef {
 	apiKeyEnv: string;
 	walletKeyEnv: string;
 	topUpEnv: string;
+	/** The assisted top-up when the knob is unset: Venice's is 5 (its minimum), Katana's is 1. */
+	defaultTopUpUsd: number;
 	catalog: readonly CatalogPin[];
 	/** What the plain-words failures call it. */
 	label: string;
@@ -98,7 +100,7 @@ export interface WalletProviderDef {
 	addressOf: (key: string) => Promise<string>;
 }
 
-/** Assisted top-up when a wallet's on-site balance runs dry, in USD; 0 disables. */
+/** Venice's assisted top-up when its ledger runs dry, in USD; 0 disables. Its minimum top-up is about $5, so 1 would be refused. */
 export const WALLET_TOPUP_DEFAULT_USD = 5;
 /** Bound on auto-spend per process, so a failure loop cannot drain the wallet. */
 export const WALLET_TOPUP_MAX_PER_PROCESS = 3;
@@ -135,6 +137,8 @@ export const IMGN_BASE_URL_ENV = "IMGN_BASE_URL";
 export const IMGN_API_KEY_ENV = "IMGN_API_KEY";
 export const IMGN_X402_KEY_ENV = "IMGN_X402_PRIVATE_KEY";
 export const IMGN_TOPUP_ENV = "IMGN_X402_TOPUP_USD";
+/** Katana accepted a $1 top-up when asked (2026-12-18); Venice's minimum is about $5, hence the two defaults. */
+export const IMGN_TOPUP_DEFAULT_USD = 1;
 
 const IMGN_CATALOG = [
 	// Conversation: uncensored and in-house.
@@ -169,15 +173,15 @@ export function providerMode(env: Env = process.env, def: WalletProviderDef = VE
 export const veniceMode = (env: Env = process.env): VeniceMode => providerMode(env, VENICE);
 export const imgnMode = (env: Env = process.env): VeniceMode => providerMode(env, IMGNAI);
 
-/** Assisted top-up amount: unset/empty is the $5 default, 0 disables, garbage falls back to the default. */
-export function topUpUsdFromEnv(env: Env = process.env, topUpEnv: string = VENICE_TOPUP_ENV): number {
+/** Assisted top-up amount: unset/empty is the provider's default, 0 disables, garbage falls back to the default. */
+export function topUpUsdFromEnv(env: Env = process.env, topUpEnv: string = VENICE_TOPUP_ENV, defaultUsd: number = WALLET_TOPUP_DEFAULT_USD): number {
 	const raw = env[topUpEnv]?.trim();
-	if (!raw) return WALLET_TOPUP_DEFAULT_USD;
+	if (!raw) return defaultUsd;
 	const parsed = Number(raw);
-	return Number.isFinite(parsed) && parsed >= 0 ? parsed : WALLET_TOPUP_DEFAULT_USD;
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultUsd;
 }
-export const veniceTopUpUsd = (env: Env = process.env): number => topUpUsdFromEnv(env, VENICE_TOPUP_ENV);
-export const imgnTopUpUsd = (env: Env = process.env): number => topUpUsdFromEnv(env, IMGN_TOPUP_ENV);
+export const veniceTopUpUsd = (env: Env = process.env): number => topUpUsdFromEnv(env, VENICE_TOPUP_ENV, WALLET_TOPUP_DEFAULT_USD);
+export const imgnTopUpUsd = (env: Env = process.env): number => topUpUsdFromEnv(env, IMGN_TOPUP_ENV, IMGN_TOPUP_DEFAULT_USD);
 
 function pinnedModels(def: WalletProviderDef, baseUrl: string): Model<"openai-completions">[] {
 	return def.catalog.map((pin) => ({
@@ -295,6 +299,7 @@ const VENICE: WalletProviderDef = {
 	apiKeyEnv: VENICE_API_KEY_ENV,
 	walletKeyEnv: VENICE_X402_KEY_ENV,
 	topUpEnv: VENICE_TOPUP_ENV,
+	defaultTopUpUsd: WALLET_TOPUP_DEFAULT_USD,
 	catalog: VENICE_CATALOG,
 	label: "Venice",
 	tag: "venice",
@@ -313,7 +318,7 @@ const VENICE: WalletProviderDef = {
  */
 function walletFetch(baseUrl: string, key: string, env: Env): typeof fetch {
 	type VeniceClient = import("venice-x402-client").VeniceClient;
-	const topUpUsd = topUpUsdFromEnv(env, VENICE_TOPUP_ENV);
+	const topUpUsd = topUpUsdFromEnv(env, VENICE_TOPUP_ENV, WALLET_TOPUP_DEFAULT_USD);
 	const topUps = { count: 0 };
 	const warnedLow = { value: false };
 	let session: Promise<VeniceClient> | undefined;
@@ -365,6 +370,7 @@ export const IMGNAI: WalletProviderDef = {
 	apiKeyEnv: IMGN_API_KEY_ENV,
 	walletKeyEnv: IMGN_X402_KEY_ENV,
 	topUpEnv: IMGN_TOPUP_ENV,
+	defaultTopUpUsd: IMGN_TOPUP_DEFAULT_USD,
 	catalog: IMGN_CATALOG,
 	label: "imgnAI",
 	tag: "imgn",
@@ -382,7 +388,7 @@ export const IMGNAI: WalletProviderDef = {
  */
 function imgnWalletFetch(baseUrl: string, key: string, env: Env): typeof fetch {
 	const wallet = imgnWallet(key, new URL(baseUrl).origin);
-	const topUpUsd = topUpUsdFromEnv(env, IMGN_TOPUP_ENV);
+	const topUpUsd = topUpUsdFromEnv(env, IMGN_TOPUP_ENV, IMGN_TOPUP_DEFAULT_USD);
 	const topUps = { count: 0 };
 	const warnedLow = { value: false };
 	/** What the refused call had reserved, in atomic USDC. */
@@ -499,7 +505,7 @@ async function describeWalletProvider(def: WalletProviderDef, env: Env): Promise
 	const mode = providerMode(env, def);
 	if (mode === "key") return `${def.tag}: API key mode`;
 	if (mode === "none") return `${def.tag}: no credential set — set ${def.apiKeyEnv} or ${def.walletKeyEnv}`;
-	const topUpUsd = topUpUsdFromEnv(env, def.topUpEnv);
+	const topUpUsd = topUpUsdFromEnv(env, def.topUpEnv, def.defaultTopUpUsd);
 	const armed =
 		topUpUsd > 0
 			? `top-up $${topUpUsd.toFixed(2)} up to ${WALLET_TOPUP_MAX_PER_PROCESS}× per process`
