@@ -58,8 +58,9 @@ export function zaiProvider(env: Record<string, string | undefined> = process.en
 	});
 }
 
-// — Venice.ai and imgnAI Katana: two providers cut to one shape — an OpenAI-compatible chat endpoint
-// behind either an API key or an x402 wallet (a prepaid USDC balance on Base). API facts verified
+// — imgnAI Katana and Venice.ai: the private path's primary and its fallback — two providers cut
+// to one shape, an OpenAI-compatible chat endpoint behind either an API key or an x402 wallet (a
+// prepaid USDC balance on Base). API facts verified
 // 2026-12-16 (docs.venice.ai, the Venice client's own dist) and 2026-12-18 (Katana's llms.txt and
 // anonymous calls to its live API) — re-verify after any bump. Both add and retire models often,
 // so each catalog is a hand-pinned list, refreshed against the vendor's own model list and pricing
@@ -169,23 +170,23 @@ const WALLET_MAX_TOKENS = 8192;
 export type VeniceMode = "key" | "wallet" | "none";
 
 /** Which credential is live. Boot-time env, and the API key wins when both are set (decided 2026-12-16). */
-export function providerMode(env: Env = process.env, def: WalletProviderDef = VENICE): VeniceMode {
+export function providerMode(env: Env = process.env, def: WalletProviderDef = IMGNAI): VeniceMode {
 	if (env[def.apiKeyEnv]?.trim()) return "key";
 	if (env[def.walletKeyEnv]?.trim()) return "wallet";
 	return "none";
 }
-export const veniceMode = (env: Env = process.env): VeniceMode => providerMode(env, VENICE);
 export const imgnMode = (env: Env = process.env): VeniceMode => providerMode(env, IMGNAI);
+export const veniceMode = (env: Env = process.env): VeniceMode => providerMode(env, VENICE);
 
 /** Assisted top-up amount: unset/empty is the provider's default, 0 disables, garbage falls back to the default. */
-export function topUpUsdFromEnv(env: Env = process.env, topUpEnv: string = VENICE_TOPUP_ENV, defaultUsd: number = WALLET_TOPUP_DEFAULT_USD): number {
+export function topUpUsdFromEnv(env: Env = process.env, topUpEnv: string = IMGN_TOPUP_ENV, defaultUsd: number = IMGN_TOPUP_DEFAULT_USD): number {
 	const raw = env[topUpEnv]?.trim();
 	if (!raw) return defaultUsd;
 	const parsed = Number(raw);
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultUsd;
 }
-export const veniceTopUpUsd = (env: Env = process.env): number => topUpUsdFromEnv(env, VENICE_TOPUP_ENV, WALLET_TOPUP_DEFAULT_USD);
 export const imgnTopUpUsd = (env: Env = process.env): number => topUpUsdFromEnv(env, IMGN_TOPUP_ENV, IMGN_TOPUP_DEFAULT_USD);
+export const veniceTopUpUsd = (env: Env = process.env): number => topUpUsdFromEnv(env, VENICE_TOPUP_ENV, WALLET_TOPUP_DEFAULT_USD);
 
 function pinnedModels(def: WalletProviderDef, baseUrl: string): Model<"openai-completions">[] {
 	return def.catalog.map((pin) => ({
@@ -226,7 +227,7 @@ export async function handleLedger402(
 	ledger: WalletLedger,
 	topUpUsd: number,
 	topUps: { count: number },
-	provider: Pick<WalletProviderDef, "label" | "tag" | "topUpEnv"> = VENICE,
+	provider: Pick<WalletProviderDef, "label" | "tag" | "topUpEnv"> = IMGNAI,
 ): Promise<Response> {
 	if (topUpUsd <= 0) {
 		throw new Error(`the ${provider.label} ledger for ${ledger.address} is empty — fund it with USDC on Base, or set ${provider.topUpEnv} (0 disables)`);
@@ -295,7 +296,7 @@ async function fundedWithin(funded: () => Promise<boolean>, deadlineMs: number):
 // — Venice —
 
 /** `venice-x402-client` 0.2.0 (ethers + siwe + x402 v1) loads on the first wallet request, so key-mode boots never pay for it. */
-const VENICE: WalletProviderDef = {
+export const VENICE: WalletProviderDef = {
 	id: "venice_ai",
 	name: "Venice.ai",
 	defaultBaseUrl: DEFAULT_VENICE_BASE_URL,
@@ -354,6 +355,7 @@ function walletFetch(baseUrl: string, key: string, env: Env): typeof fetch {
 				},
 				topUpUsd,
 				topUps,
+				VENICE,
 			);
 		} catch (err) {
 			return asPlain402(err);
@@ -523,21 +525,22 @@ async function describeWalletProvider(def: WalletProviderDef, env: Env): Promise
 	return `${def.tag}: wallet ${address} on Base; ${armed}`;
 }
 
-export const veniceProvider = (env: Env = process.env): Provider<"openai-completions"> => walletProvider(VENICE, env);
-export const describeVenice = (env: Env = process.env): Promise<string> => describeWalletProvider(VENICE, env);
 export const imgnProvider = (env: Env = process.env): Provider<"openai-completions"> => walletProvider(IMGNAI, env);
 export const describeImgn = (env: Env = process.env): Promise<string> => describeWalletProvider(IMGNAI, env);
+export const veniceProvider = (env: Env = process.env): Provider<"openai-completions"> => walletProvider(VENICE, env);
+export const describeVenice = (env: Env = process.env): Promise<string> => describeWalletProvider(VENICE, env);
 
 /**
  * Every provider this agent can use: pi-ai's built-ins, without OpenAI, with Anthropic replaced
- * by Z.ai's Anthropic adapter on the Coding Plan, plus the two key-or-wallet providers.
+ * by Z.ai's Anthropic adapter on the Coding Plan, plus the private pair's two key-or-wallet
+ * providers — imgnAI the primary, Venice its fallback.
  */
 export function createAppModels(env: Env = process.env): Models {
 	const models = builtinModels();
 	models.deleteProvider("openai");
 	models.deleteProvider("anthropic");
 	models.setProvider(zaiProvider(env));
-	models.setProvider(veniceProvider(env));
 	models.setProvider(imgnProvider(env));
+	models.setProvider(veniceProvider(env));
 	return models;
 }

@@ -20,6 +20,7 @@ import {
 	IMGN_TOPUP_ENV,
 	IMGN_X402_KEY_ENV,
 	IMGNAI,
+	VENICE,
 	createAppModels,
 	describeImgn,
 	describeVenice,
@@ -226,7 +227,7 @@ test("handleLedger402: top up, confirm funded, retry once", async () => {
 test("handleLedger402: disabled top-up fails with the fund-it sentence and never spends", async () => {
 	const calls: string[] = [];
 	await assert.rejects(
-		handleLedger402(scriptedLedger({ retryStatus: 200 }, calls), 0, { count: 0 }),
+		handleLedger402(scriptedLedger({ retryStatus: 200 }, calls), 0, { count: 0 }, VENICE),
 		/is empty — fund it with USDC on Base, or set VENICE_X402_TOPUP_USD/,
 	);
 	assert.deepEqual(calls, [], "no spend attempts when disabled");
@@ -278,6 +279,8 @@ test("imgn_ai is registered beside venice_ai, with exactly its own pinned models
 	const imgn = createAppModels({}).getProvider("imgn_ai")!;
 	assert.ok(imgn, "imgn_ai is in the app registry");
 	assert.equal(IMGN_MODELS.length, 5);
+	const ids = createAppModels({}).getProviders().map((p) => p.id);
+	assert.ok(ids.indexOf("imgn_ai") < ids.indexOf("venice_ai"), "imgn_ai is the private path's primary: registered before venice_ai");
 	assert.deepEqual(
 		imgn.getModels().map((m) => m.id).sort(),
 		[...IMGN_MODELS].sort(),

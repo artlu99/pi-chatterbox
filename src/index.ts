@@ -97,8 +97,8 @@ async function main(): Promise<void> {
 		`privacy: ${privateMode() ? "private pair (sentinel present, re-checked per turn; history is one shared profile)" : "standard pair (no sentinel, re-checked per turn; history is one shared profile)"}`,
 	);
 	for (const [id, describe, mode, tag] of [
-		["venice_ai", describeVenice, veniceMode, "venice"],
 		["imgn_ai", describeImgn, imgnMode, "imgn"],
+		["venice_ai", describeVenice, veniceMode, "venice"],
 	] as const) {
 		if (model.provider !== id && compactor.provider !== id) continue;
 		console.log(await describe());

@@ -32,8 +32,8 @@ export function resolveModelSpec(): ModelSpec {
 	if (raw) return parseModel(raw, name);
 	throw new Error(
 		priv
-			? `MODEL_PRIVATE is not set, but the ${PRIVATE_SENTINEL} sentinel selects the private path — set MODEL_PRIVATE=venice_ai/<model> in .env (or remove the sentinel for the standard pair)`
-			: `No MODEL set — set MODEL=zai/glm-5.4 and MODEL_PRIVATE=venice_ai/<model> in .env (touch the ${PRIVATE_SENTINEL} sentinel to run the private pair)`,
+			? `MODEL_PRIVATE is not set, but the ${PRIVATE_SENTINEL} sentinel selects the private path — set MODEL_PRIVATE=imgn_ai/<model> in .env (or remove the sentinel for the standard pair)`
+			: `No MODEL set — set MODEL=zai/glm-5.4 and MODEL_PRIVATE=imgn_ai/<model> in .env (touch the ${PRIVATE_SENTINEL} sentinel to run the private pair)`,
 	);
 }
 
