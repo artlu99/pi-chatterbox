@@ -32,7 +32,7 @@ import {
 	veniceProvider,
 	veniceTopUpUsd,
 	zaiProvider,
-} from "./providers.js";
+} from "../src/providers.js";
 
 const OPENAI_CODING_ENDPOINT = "https://api.z.ai/api/coding/paas/v4";
 

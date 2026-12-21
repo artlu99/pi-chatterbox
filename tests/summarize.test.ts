@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { Api, AssistantMessage, Model, Models } from "@earendil-works/pi-ai";
 import { Refused } from "pi-optchat/core";
-import { asLine, createSummarizer, LINE_BYTES, reasoningFor, summarizerMessage, SUMMARIZER_PROMPT } from "./summarize.js";
+import { asLine, createSummarizer, LINE_BYTES, reasoningFor, summarizerMessage, SUMMARIZER_PROMPT } from "../src/summarize.js";
 
 test("asLine: flattens newlines and collapses whitespace — the model is never told about shape", () => {
 	assert.equal(asLine("Weather answered.\n\none\ntwo  three"), "Weather answered.; one; two three");

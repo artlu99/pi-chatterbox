@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { NOTES_KEPT, Notes, reactionNote } from "./notes.js";
-import type { InboundMessage, Transport } from "./transport/types.js";
+import { NOTES_KEPT, Notes, reactionNote } from "../src/notes.js";
+import type { InboundMessage, Transport } from "../src/transport/types.js";
 
 const apron = { name: "apron" } as Transport;
 const discord = { name: "discord" } as Transport;

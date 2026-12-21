@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ApronTransport, classify, classifyReaction, type Allow, type ApronMessage, type ApronReactions, type ApronSocket } from "./apron.js";
-import type { InboundMessage } from "./types.js";
+import { ApronTransport, classify, classifyReaction, type Allow, type ApronMessage, type ApronReactions, type ApronSocket } from "../../src/transport/apron.js";
+import type { InboundMessage } from "../../src/transport/types.js";
 
 const ME = "bot-1";
 const OWNER = "owner-1";

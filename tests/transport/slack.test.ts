@@ -2,9 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Socket } from "./socket.js";
-import { SLACK_MAX_LENGTH, SlackTransport, classify, type SlackEvent } from "./slack.js";
-import type { InboundMessage } from "./types.js";
+import type { Socket } from "../../src/transport/socket.js";
+import { SLACK_MAX_LENGTH, SlackTransport, classify, type SlackEvent } from "../../src/transport/slack.js";
+import type { InboundMessage } from "../../src/transport/types.js";
 
 const OWNER = "U000000002";
 const STRANGER = "U000000003";

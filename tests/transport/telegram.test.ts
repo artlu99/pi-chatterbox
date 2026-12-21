@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { InboundMessage } from "./types.js";
-import { TELEGRAM_MAX_LENGTH, TelegramTransport, classify, stripBotMention, type TelegramMessage, type TelegramUpdate } from "./telegram.js";
+import type { InboundMessage } from "../../src/transport/types.js";
+import { TELEGRAM_MAX_LENGTH, TelegramTransport, classify, stripBotMention, type TelegramMessage, type TelegramUpdate } from "../../src/transport/telegram.js";
 
 const OWNER = "700000002";
 const STRANGER = "700000003";

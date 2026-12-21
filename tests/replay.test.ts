@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { planReplay, REPLAY_CHUNK, REPLAY_MAX_MESSAGES, ReplayCursor } from "./replay.js";
-import type { InboundMessage } from "./transport/types.js";
+import { planReplay, REPLAY_CHUNK, REPLAY_MAX_MESSAGES, ReplayCursor } from "../src/replay.js";
+import type { InboundMessage } from "../src/transport/types.js";
 
 /** The i-th missed message of a chat, at log position 1000 + i. */
 const msg = (i: number, chatId = "general", username = "Owner"): InboundMessage => ({

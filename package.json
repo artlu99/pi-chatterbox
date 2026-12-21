@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --no-warnings --import tsx --test \"src/**/*.test.ts\"",
+    "test": "node --no-warnings --import tsx --test \"tests/**/*.test.ts\"",
     "test:e2e": "node --no-warnings --import tsx --test \"e2e/*.test.ts\"",
     "fakes": "node --no-warnings --import tsx e2e/serve-fakes.ts",
     "start": "tsx watch src/index.ts",

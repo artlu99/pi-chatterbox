@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chatIdOf, Forwarder, messageIdOf, type DeliveryInput } from "./forward.js";
-import type { PocketTts } from "./tts.js";
-import type { Transport, VoiceAudio } from "./transport/types.js";
+import { chatIdOf, Forwarder, messageIdOf, type DeliveryInput } from "../src/forward.js";
+import type { PocketTts } from "../src/tts.js";
+import type { Transport, VoiceAudio } from "../src/transport/types.js";
 
 /** A journal stub: fixed submissions, `inputsSince` filters like the real scan would. */
 function journal(inputs: DeliveryInput[]) {

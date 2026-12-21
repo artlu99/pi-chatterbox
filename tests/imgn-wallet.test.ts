@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import OpenAI from "openai";
 import { Wallet, verifyMessage, verifyTypedData } from "ethers";
-import { baseAccept, completionToSse, decodePaymentRequired, imgnProof, type PaymentAccept, signTopUp, toNonStreaming } from "./imgn-wallet.js";
+import { baseAccept, completionToSse, decodePaymentRequired, imgnProof, type PaymentAccept, signTopUp, toNonStreaming } from "../src/imgn-wallet.js";
 
 // `openai` is pi-ai's own dependency: the reader the de-streaming bridge has to satisfy.
 

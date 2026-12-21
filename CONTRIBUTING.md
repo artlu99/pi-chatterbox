@@ -35,11 +35,11 @@ The plain runner exits cleanly on stdin EOF. CLI-only commands: `/prompt` (perso
 
 ## Testing
 
-Three layers: the unit tests, the end-to-end suite against fakes, and the smoke tests. All run through `tsx` on Node's built-in runner, and none of the first two needs a key, a server or the network.
+Three layers: the unit tests, the end-to-end suite against fakes, and the smoke tests. All run through `tsx` on Node's built-in runner, and none of the first two needs a key, a server or the network. The unit tests live in `tests/`, mirroring `src/`'s layout (moved out of `src/` on 2026-12-20, where they sat beside their sources).
 
 ### Typecheck and unit tests
 
-- `bun run typecheck` (`tsc --noEmit`) and `bun run test` (239 tests; the two that read a key touch no network). `tsx` does not type-check, so a green start proves nothing about types. One test: `node --no-warnings --import tsx --test --test-name-pattern="Bearer" src/providers.test.ts`.
+- `bun run typecheck` (`tsc --noEmit`) and `bun run test` (239 tests; the two that read a key touch no network). `tsx` does not type-check, so a green start proves nothing about types. One test: `node --no-warnings --import tsx --test --test-name-pattern="Bearer" tests/providers.test.ts`.
 - `skipLibCheck` stays on: pi-ai's generated `*.models.d.ts` do not type-check (upstream). Nothing to fix here.
 
 ### End to end, against fakes
@@ -159,7 +159,7 @@ The model is told **nothing about length or shape** — `asLine` flattens newlin
 
 The thinking level comes from `reasoningFor`, the reference wrapper's clamp (never "no level", which on Z.ai means thinking on). Its 16,384 `maxTokens` is a backstop at 6× the largest measured reply, not a budget — the old 32,768 cap cut legitimate work. Verified through the module on the captured tasks: root merge 17–20 s / 1.4–2.7k tokens, mid merge 7 s / ~500.
 
-COMPACT survives only for a message **with images** (its task attaches them), under the constants above it in `agent.ts`. Failure semantics stay pi-optchat's own: no text → `Refused`, so the node keeps its start; anything else → a plain error, so a 429 storm delays summaries (`retryMs`) instead of degrading them for good. Retryable errors are asked again twice with backoff first. All of it is pinned by tests in `src/summarize.test.ts`.
+COMPACT survives only for a message **with images** (its task attaches them), under the constants above it in `agent.ts`. Failure semantics stay pi-optchat's own: no text → `Refused`, so the node keeps its start; anything else → a plain error, so a 429 storm delays summaries (`retryMs`) instead of degrading them for good. Retryable errors are asked again twice with backoff first. All of it is pinned by tests in `tests/summarize.test.ts`.
 **A reply waits on the memory pipeline** (`memory.settle` in optchat's `beforeRequest`): a request's run does not reach the model until the summary tree has built every part of its view (or everything pending has failed) — no timeout, minutes with a failing backlog. That, not the model call, was the "bot hangs forever but logs every 2 s" of 2026-12-15: the settle gate sat behind the compactor storm above.
 
 Restarting doesn't clear it (the backlog is in the DB), and a message that arrives mid-run **queues but is not re-admitted after a restart** — pi-durable places a submission only at admission time, so a queued input stays orphaned until the next admission; re-send it.
@@ -194,7 +194,7 @@ The boot `active` object is the same one the summarizer closures captured; the c
 
 The voice is synthesized **once per reply** (`voiceFor` in `src/deliver.ts`), at delivery time, for the channel the reply belongs to — and its `deliver` encodes the WAV its own way (Discord OGG/Opus, Apron MP3, Telegram OGG/Opus, Slack MP3).
 
-The shape a reply takes is the channel's to choose, never the core's. A failed send stops the sweep for a retry, as with one channel (pinned by tests in `src/forward.test.ts`). A transport that ends for good (`onEnd`, a dead token) still stops the process, whatever the others are doing.
+The shape a reply takes is the channel's to choose, never the core's. A failed send stops the sweep for a retry, as with one channel (pinned by tests in `tests/forward.test.ts`). A transport that ends for good (`onEnd`, a dead token) still stops the process, whatever the others are doing.
 
 The model is **channel-agnostic** (owner decision, 2026-12-17): it is told every channel's `context` each turn and never which one a message came from — one conversation, wherever it is held — and typing ends only on the message's own transport (the handler calls `endTyping` when the turn ends *and* on a failed turn — Apron's indicator needs the latter, Discord's error `send` no longer has to be its own fallback).
 **The multi-channel contract** is the header of `src/transport/types.ts` — a capability-by-channel table — and every capability is an optional member or a declared flag there; the core never asks for a channel by name. Settled 2026-12-17 (owner: "closing down all seams").
@@ -247,7 +247,7 @@ Seen live the same day: a 👍 on the agent's own voice reply was registered, no
 
 **A run is shown live where a channel can hold it** (`src/trace.ts`, since 2026-12-18; Apron only — Discord has nothing of the kind). Before `ask`, the handler opens a `LiveReply` on the channel the message came from, where the reply will land: the chat asked in, quoting the message. Origin-only since 2026-12-18 — a live message is a promise that the reply will settle it, and with replies origin-only nothing else will. A channel that cannot hold one answers null, and a failure to open one is logged and never costs the turn; the turn waits at most `LIVE_OPEN_MS` (3 s) for it to open, since a hung connection must not hold the start of a turn back, and one that opens after that is dropped.
 
-`liveReplies` is in `src/trace.ts`, pinned by `src/trace.test.ts`.
+`liveReplies` is in `src/trace.ts`, pinned by `tests/trace.test.ts`.
 
 `Agent.ask` takes a `RunView`: it opens a conversation watch for the length of the wait — and goes on without it if the watch cannot be opened, since by then the input is journaled and the run is on (review) — and hands `docs["pi.live"]` to the view at each commit — the response being generated (throttled to every 100 ms) and the round's tool calls; `Trace.update` turns that into the text to show, the end (1,500 characters, cut at a line) of the current round's thinking, kept across tool rounds and shown under `Running <tools>…` while tools are at work, and returns undefined when nothing changed, so nothing is written then.
 
@@ -275,7 +275,7 @@ One sweep pass loops until the journal owes nothing new (2026-12-17): a pass fet
 
 First boot of the forwarder marks all prior replies delivered (cutover baseline — no stale flood); a corrupt cursor file fails the boot loudly rather than re-delivering everything.
 
-**Redaction** (`src/redact.ts`, since 2026-12-18 — Apron alone did it before, for two tokens). The agent has a shell and every credential is a file on its disk, so every credential this process was given by environment variable — a name ending in `_TOKEN`, `_API_KEY` or `_PRIVATE_KEY`, 12 characters or more — is cut from an answer before anything is made of it (the voice would otherwise speak it), from a notice, from a failed turn's error and from a run's trace, on every channel. By name, so a new channel or provider needs no change here. What only a channel knows stays its own: Apron still cuts its own token, which the server may rotate at sign-in. Pinned by `src/redact.test.ts` and the sweep test beside it.
+**Redaction** (`src/redact.ts`, since 2026-12-18 — Apron alone did it before, for two tokens). The agent has a shell and every credential is a file on its disk, so every credential this process was given by environment variable — a name ending in `_TOKEN`, `_API_KEY` or `_PRIVATE_KEY`, 12 characters or more — is cut from an answer before anything is made of it (the voice would otherwise speak it), from a notice, from a failed turn's error and from a run's trace, on every channel. By name, so a new channel or provider needs no change here. What only a channel knows stays its own: Apron still cuts its own token, which the server may rotate at sign-in. Pinned by `tests/redact.test.ts` and the sweep test beside it.
 
 ### pi-durable gotchas
 

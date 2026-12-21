@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { redact } from "./redact.js";
+import { redact } from "../src/redact.js";
 
 /** What a process is typically given: channel tokens, model keys, and values that are not credentials. */
 const ENV = {

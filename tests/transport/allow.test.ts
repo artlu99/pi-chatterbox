@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { allowlist, idList } from "./allow.js";
+import { allowlist, idList } from "../../src/transport/allow.js";
 
 test("allowlist: trims and drops blanks — and a channel that names no user does not start, saying where to find one", () => {
 	assert.deepEqual([...allowlist([" a ", "", "b"], "T", "T_ALLOWED_USER_IDS", "T user ids", "Find it in settings.")], ["a", "b"]);

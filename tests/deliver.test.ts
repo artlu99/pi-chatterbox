@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { deliverReply, voiceFor } from "./deliver.js";
-import type { PocketTts } from "./tts.js";
-import type { OutboundReply, Transport, VoiceAudio } from "./transport/types.js";
+import { deliverReply, voiceFor } from "../src/deliver.js";
+import type { PocketTts } from "../src/tts.js";
+import type { OutboundReply, Transport, VoiceAudio } from "../src/transport/types.js";
 
 const audio: VoiceAudio = { data: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", name: "reply.wav" };
 const tts = (result: VoiceAudio | null): PocketTts => ({ speak: async () => result } as unknown as PocketTts);

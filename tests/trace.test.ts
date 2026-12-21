@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { liveReplies, THINKING_TAIL, Trace, tail } from "./trace.js";
-import type { LiveReply, Transport } from "./transport/types.js";
+import { liveReplies, THINKING_TAIL, Trace, tail } from "../src/trace.js";
+import type { LiveReply, Transport } from "../src/transport/types.js";
 
 /** A commit of `pi.live` as the handler sees it: the response being generated, and the round's tool calls. */
 const live = (blocks?: unknown[], tools?: Array<{ name: string; status: string }>) => ({ ...(blocks ? { generation: { attempt: 1, message: { content: blocks } } } : {}), ...(tools ? { tools } : {}) });

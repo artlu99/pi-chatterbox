@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Memory } from "pi-optchat/core";
-import { waitForMemory } from "./readiness.js";
+import { waitForMemory } from "../src/readiness.js";
 
 /** A memory as far as the readiness gate reads it. `settle` may hang until aborted, as the real one does. */
 function fakeMemory(extra: { pending?: number; ready?: boolean; settle?: (signal?: AbortSignal) => Promise<void>; retryIn?: number; lastError?: string } = {}) {

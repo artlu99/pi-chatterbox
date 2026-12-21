@@ -5,8 +5,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Client, Message, MessageReaction, User } from "discord.js";
 import { GatewayIntentBits, MessageFlags } from "discord.js";
-import { wavWaveform } from "../audio.js";
-import { DISCORD_MAX_LENGTH, DiscordTransport, classify, classifyReaction, describe, stripBotMention, type Allow } from "./discord.js";
+import { wavWaveform } from "../../src/audio.js";
+import { DISCORD_MAX_LENGTH, DiscordTransport, classify, classifyReaction, describe, stripBotMention, type Allow } from "../../src/transport/discord.js";
 
 const OWNER = "owner-1";
 const BOT = "bot-1";

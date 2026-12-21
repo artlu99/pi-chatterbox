@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { wavDuration, wavToOpusOgg, wavWaveform } from "./audio.js";
+import { wavDuration, wavToOpusOgg, wavWaveform } from "../src/audio.js";
 
 /** A minimal 16-bit mono PCM RIFF file of `seconds` at 24 kHz, with optional per-sample content. */
 function wav(seconds = 2, sampleRate = 24_000, sample?: (index: number) => number): Uint8Array {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PRIVATE_SENTINEL, privateMode, resolveCompactorSpec, resolveModelSpec } from "./model.js";
+import { PRIVATE_SENTINEL, privateMode, resolveCompactorSpec, resolveModelSpec } from "../src/model.js";
 
 /** Point the sentinel seam at a fresh temp file for the body of a test, then put everything back. */
 async function withSentinel(present: boolean, run: () => Promise<void>): Promise<void> {

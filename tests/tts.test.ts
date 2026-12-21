@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { PocketTts, describeVoice, speakable, voiceGate } from "./tts.js";
+import { PocketTts, describeVoice, speakable, voiceGate } from "../src/tts.js";
 
 test("speakable: fenced code blocks are announced, not read", () => {
 	assert.equal(speakable("Look:\n```js\nconsole.log('secret');\n```"), "Look:\n, code omitted,");

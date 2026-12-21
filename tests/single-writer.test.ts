@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { acquireProfileLock, ProfileLockError } from "./single-writer.js";
+import { acquireProfileLock, ProfileLockError } from "../src/single-writer.js";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
