@@ -1,28 +1,33 @@
-# Template unit for running several pi-chatterbox checkouts on one machine,
-# one systemd service per checkout. The instance name (%i) is the checkout's
-# directory name under /data/home: a checkout at /data/home/mybot runs as
+# User-level systemd template for running several pi-chatterbox checkouts on
+# one machine, one unit per checkout, as your own user — no sudo. The instance
+# name (%i) is the checkout's directory name under /data/home: a checkout at
+# /data/home/mybot runs as
 #
-#   sudo cp deploy/pi-chatterbox@.service /etc/systemd/system/
-#   sudo sed -i "s/^User=.*/User=$(id -un)/" /etc/systemd/system/pi-chatterbox@.service
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now pi-chatterbox@mybot
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/pi-chatterbox@.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now pi-chatterbox@mybot
+#
+# Starting at boot needs lingering, once, from a sudo shell:
+#   sudo loginctl enable-linger "$(id -un)"
 #
 # Each checkout keeps its own data/, .env, persona/ and profile lock; give
 # each a distinct DISCORD_ALLOWED_CHANNEL_IDS (or its own bot token) and its
 # own OPTCHAT_PROFILE. The default checkout keeps its hand-rolled
 # pi-chatterbox.service — this template is for additional instances.
-# For hard PII separation between instances, give each a different User=:
-# same-user instances can read each other's data by design.
+# For hard PII separation between instances, run each under its own account
+# (own checkout, own user unit): same-user instances can read each other's
+# data by design.
+# A user unit cannot order against system units (network-online.target,
+# pocket-tts.service): a boot before the network fails its first sign-in and
+# Restart=on-failure retries in 5 s; PocketTTS is first called per reply,
+# long after it is up.
 
 [Unit]
 Description=pi-chatterbox Discord agent, instance %i (pi-durable + optchat)
-After=network-online.target pocket-tts.service
-Wants=network-online.target pocket-tts.service
 
 [Service]
-User=REPLACE_WITH_YOUR_USER
 WorkingDirectory=/data/home/%i
-Environment=HOME=/data/home
 # persona/ROLE.md restarts this unit by name, so an instance restarts only
 # itself. The default checkout's unit sets no such variable and the persona
 # falls back to "pi-chatterbox".
@@ -42,4 +47,4 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

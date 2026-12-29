@@ -137,7 +137,7 @@ drain costs one top-up; 3 per process):
    line.
 5. Only then on the live bot: the private pair on imgnAI in `.env` (`MODEL_PRIVATE=imgn_ai/<id>`
    and `COMPACTOR_PRIVATE=imgn_ai/<id>`, picked from `IMGN_CATALOG` in `src/providers.ts`),
-   `touch .private` && `sudo systemctl restart pi-chatterbox`; back with `rm .private` and a restart.
+   `touch .private` && `systemctl --user restart pi-chatterbox`; back with `rm .private` and a restart.
 
 How to read a failure — each one reaches the chat in plain words, and nothing is retried:
 

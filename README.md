@@ -105,10 +105,13 @@ all: they are read on every request.
 
 ### As a service
 
-    sudo cp deploy/pi-chatterbox@.service /etc/systemd/system/
-    sudo sed -i "s/^User=.*/User=$(id -un)" /etc/systemd/system/pi-chatterbox@.service
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now pi-chatterbox@mybot    # one instance per checkout
+A user unit: no sudo to run, stop or restart it. Starting at boot is what
+lingering is for — once, from a sudo shell: `sudo loginctl enable-linger "$(id -un)"`.
+
+    mkdir -p ~/.config/systemd/user
+    cp deploy/pi-chatterbox@.service ~/.config/systemd/user/
+    systemctl --user daemon-reload
+    systemctl --user enable --now pi-chatterbox@mybot    # one instance per checkout
 
 The unit runs the plain command above, never the watcher: a watcher restart on
 the bot's own `src/` edit once killed a reply mid-delivery. It starts at boot,
@@ -116,9 +119,9 @@ restarts after crashes, and waits out an in-flight reply before stopping
 (`TimeoutStopSec=300`). A boot failure — bad token, refused profile lock, a
 config error — fails the unit, so a dead bot never looks `active`.
 
-- Logs: `journalctl -u pi-chatterbox -f`. When replies stop, read
-  `journalctl -u pi-chatterbox -n 50`, not only `systemctl status`.
-- An edit under `src/` applies on the next restart (`sudo systemctl restart
+- Logs: `journalctl --user -u pi-chatterbox -f`. When replies stop, read
+  `journalctl --user -u pi-chatterbox -n 50`, not only `systemctl --user status`.
+- An edit under `src/` applies on the next restart (`systemctl --user restart
   pi-chatterbox`); the bot restarts itself that way after its own edits.
 - At boot it shows *offline* until its memory view is ready (`memory: catching
   up (N pending)…`, then `memory: ready in X s`). A silent boot means it

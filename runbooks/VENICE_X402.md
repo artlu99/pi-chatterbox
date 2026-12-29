@@ -91,16 +91,16 @@ minimum around $5), then:
 
 1. `.env`: real `VENICE_X402_PRIVATE_KEY=0x…`, `VENICE_X402_TOPUP_USD=5`
    (or `0` first for a dry run on the live bot — recommended).
-2. `touch .private` && `sudo systemctl restart pi-chatterbox`. Boot must show
+2. `touch .private` && `systemctl --user restart pi-chatterbox`. Boot must show
    `privacy: private`, `venice: wallet 0x… on Base; top-up …`, and the heretic model line.
-   (A malformed key crash-loops the unit: `systemctl status`, fix `.env`, restart.)
-3. **DM the bot.** `journalctl -u pi-chatterbox -f` shows
+   (A malformed key crash-loops the unit: `systemctl --user status`, fix `.env`, restart.)
+3. **DM the bot.** `journalctl --user -u pi-chatterbox -f` shows
    `[venice] ledger empty; topping up $5.00 via x402 (attempt 1/3)` → confirm-funded pause →
    the reply arrives. With `TOPUP_USD=0`: the chat error names the wallet and the knob,
    nothing spent.
 4. **Second DM** = a normal funded turn: no top-up line, a silent debit (a short reply is
    fractions of a cent; the balance debug line shows it).
-5. Back to standard: `rm .private` && `sudo systemctl restart pi-chatterbox`. The default
+5. Back to standard: `rm .private` && `systemctl --user restart pi-chatterbox`. The default
    profile/Z.ai pair returns; the shared history stays as it is (one profile by design —
    see README's known consideration).
 
