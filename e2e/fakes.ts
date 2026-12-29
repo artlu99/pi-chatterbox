@@ -371,17 +371,26 @@ export const APRON_ROOM = "general";
  * text (§4.8.5): a post with an `append` embed gets a streaming write URL, which a save of that
  * message ends, and a save may add an `upload` (§4.8.2), as the real server does.
  */
+/** A message body as the fake records it: what the bot sent, its unknown members included, as the real server keeps them. */
+export interface ApronBody {
+	text?: string;
+	format?: string;
+	embeds?: Array<{ kind: string; title?: string }>;
+	/** A reply's tag (`OutboundReply.tag`): the text and the voice note of one reply share `seq`. */
+	pi?: { seq: number; part: "text" | "voice"; voice?: "pending" | "none" };
+}
+
 export class FakeApron {
 	readonly server: Server;
 	readonly port!: number;
-	readonly posts: Array<{ requestId?: string; roomId: string; replyTo?: string; body: { text?: string; embeds?: Array<{ kind: string; title?: string }> } }> = [];
+	readonly posts: Array<{ requestId?: string; roomId: string; replyTo?: string; body: ApronBody }> = [];
 	/** The id the server gave each post, in the order of `posts`. */
 	readonly messageIds: string[] = [];
 	readonly uploads: Array<{ contentType: string; bytes: Buffer }> = [];
 	/** Every `typing` value the bot sent, in order. */
 	readonly typing: number[] = [];
 	/** Saves and deletes the bot made of its own messages, in order: `message` requests that name one. */
-	readonly saves: Array<{ requestId?: string; messageId: string; deleted?: boolean; body?: { text?: string; embeds?: Array<{ kind: string; title?: string }> } }> = [];
+	readonly saves: Array<{ requestId?: string; messageId: string; deleted?: boolean; body?: ApronBody }> = [];
 	/** What each live text's writer sent, in order: its write URL, then one entry per write. */
 	readonly trace: Array<{ url: string; writes: string[] }> = [];
 	signIns = 0;
@@ -1294,6 +1303,9 @@ export function spawnBot(options: BotOptions): Bot {
 		CHANNEL: "discord",
 		OPTCHAT_PROFILE: options.profile,
 		MODEL: "zai/glm-5.4",
+		COMPACTOR_MODEL: "", // unset: the compactor is the model, as every scenario expects — whatever the owner's .env says
+		COMPACTOR_PRIVATE: "",
+		PRIVATE_SENTINEL: "/nonexistent/pi-chatterbox-e2e/.private", // the repo's own sentinel — the owner's private pair — must not send a fake-model run to a real provider
 		ZAI_ANTHROPIC_BASE_URL: options.modelPort ? `http://127.0.0.1:${options.modelPort}` : "",
 		ZAI_API_KEY: "e2e-dummy-key",
 		DISCORD_BOT_TOKEN: "e2e-fake-token",
