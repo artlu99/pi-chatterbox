@@ -15,3 +15,7 @@ tensors/
 *.swp
 *.swo
 *~
+# The owner's own persona lives outside the repo: PERSONA_DIR in .env points the bot at it, and
+# persona/ keeps the repo's. A tracked file cannot be ignored, so an override has to be a path
+# of its own — a working-tree snapshot once carried the other one into checkpoint refs.
+/persona.local/

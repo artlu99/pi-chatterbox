@@ -336,6 +336,7 @@ The second key-or-wallet provider (added 2026-12-18; API facts from Katana's own
 - Missing or empty file: the section is left out. Unreadable: the harness keeps the section's last shown text and reports `extension_error`; the request still goes out.
 - Outside a section render use `Persona.status()`, never `text()`: `text()` throws on an unreadable file, and calling it at boot stopped the agent from starting (fixed).
 - All layers are registered whether or not the files exist, so creating one later needs no restart.
+- The directory is `PERSONA_DIR` (default `persona/`), resolved once at boot (`src/index.ts`): switching it is a restart, an edit inside it is not. An owner's own persona that must stay out of the repo lives in a directory `.gitignore` names — `persona.local/` here since 2026-12-29, with `PERSONA_DIR=persona.local` in `.env` — while the repo's `persona/` stays what it is. A tracked file cannot be ignored, so an override has to be a path of its own: the same three files edited in place were carried into 18 checkpoint refs before this.
 
 ## Voice
 

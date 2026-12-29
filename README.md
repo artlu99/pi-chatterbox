@@ -44,7 +44,9 @@ as text instead. Never both: the voice bubble is the reply, not a teaser.
 
 The character lives in three ordinary Markdown files: `SOUL.md` (temperament
 and values), `IDENTITY.md` (who it presents as), `ROLE.md` (the job in this
-deployment — tools, rules, how to restart itself). They are read fresh on
+deployment — tools, rules, how to restart itself), in `persona/` unless
+`PERSONA_DIR` points elsewhere — an untracked directory, for a persona that
+stays out of the repo. They are read fresh on
 every message: edit one mid-conversation and the very next reply already
 reflects it. The files are yours to write; the agent treats them as who to be,
 not as configuration to optimize.
