@@ -11,7 +11,7 @@ import { isRetryableAssistantError, type Api, type AssistantMessage, type Model,
 import { createCompressor, openMemory, type Compressor, type Memory } from "pi-optchat/core";
 import { optchat, SqliteStore, type Read } from "pi-optchat/durable";
 import { waitForMemory } from "./readiness.js";
-import type { DeliveryInput } from "./forward.js";
+import { deliveryInput, replyKey, type DeliveryInput } from "./forward.js";
 import { createSummarizer } from "./summarize.js";
 import type { RunLive, RunView } from "./trace.js";
 import { Persona, type PersonaLayer } from "./persona.js";
@@ -272,7 +272,14 @@ export class Agent {
 					registry,
 					env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workspaceDir }),
 					// OptChat's summaries replace Pi's compaction; the extension declines any that starts.
-					settings: { compaction: { enabled: false } },
+					// A run pi-durable fails — model_error, no_model, interrupted, restart_limit,
+					// nothing_to_answer, turn_limit — starts the next run with the inputs queued behind
+					// it, as an answered one does. Pi's default, "keep", leaves them queued until the next
+					// admission on any channel: that chat would type forever, and the sweep — which stops
+					// at a queued input — would deliver nothing later, on any channel, until someone wrote
+					// again. A faulted or orphaned run ends without a boundary and still parks the queue
+					// (CONTRIBUTING.md, "The durable loop's states").
+					settings: { compaction: { enabled: false }, afterFailedRun: "continue" },
 					onReport: ({ kind, error }) => console.warn(`[harness] ${kind}: ${error instanceof Error ? error.message : String(error)}`),
 				},
 				ctx,
@@ -335,15 +342,17 @@ export class Agent {
 		const deadline = Date.now() + this.settleMs;
 		await Promise.race([this.memory.settle().catch(() => {}), sleep(Math.max(0, deadline - Date.now()))]);
 		await Promise.race([this.harness.waitForIdle(ctx).catch(() => {}), sleep(Math.max(0, deadline - Date.now()))]);
+		// The conversation first, then the in-memory pair: a configure that throws leaves the flip
+		// unapplied whole — the old model and the old compactor keep serving, and the next turn
+		// retries it — instead of half-applied, with the summarizer on the new pair for good.
+		await this.root.configure({ model }, ctx);
 		this.pair = { model, compactor: compactorSpec };
 		this.active.compactor = compactor;
-		// configure is its own committed change; the drain above lands it between runs whenever the bound allows.
-		await this.root.configure({ model }, ctx);
 		console.log(`privacy flip: model ${model.provider}/${model.modelId}, compactor ${compactorSpec.provider}/${compactorSpec.modelId}`);
 	}
 
 	/**
-	 * Send one message and wait for the answer. `requestId` makes it durable and
+	 * Send one message and wait for its run to settle. `requestId` makes it durable and
 	 * idempotent: a redelivered message returns the original submission instead of
 	 * running twice. A message that arrives mid-run queues behind the current one.
 	 * `admitted` runs once the input is in the journal — the point after which durable
@@ -354,8 +363,13 @@ export class Agent {
 	 * reply is delivered under, the same one the sweep gives it (src/forward.ts). The watch sees
 	 * whichever run is on: one conversation, runs one at a time, so a message queued behind a
 	 * running one is shown from that run until its own begins.
+	 *
+	 * The reply itself never comes from here: an answered or a failed run alike reaches its chat
+	 * through the delivery sweep, which reads the journal, so nothing depends on this caller
+	 * living to see the run end. Resolves when the run settled; rejects when the input could not
+	 * be admitted or the wait itself failed.
 	 */
-	async ask(text: string, requestId: string, admitted?: () => void | Promise<void>, view?: RunView): Promise<string> {
+	async ask(text: string, requestId: string, admitted?: () => void | Promise<void>, view?: RunView): Promise<void> {
 		const submission = await this.root.submit({ type: "input", content: text, requestId }, ctx);
 		await admitted?.();
 		// The watch is a nicety: one that cannot be opened costs the live messages the run, never the run itself.
@@ -374,12 +388,7 @@ export class Agent {
 		}
 		try {
 			const settled = await submission.wait(ctx);
-			view?.settled(settled.status === "done" ? `a${settled.answer ?? submission.id}` : `u${submission.id}`);
-			if (settled.status === "done" && settled.answer != null) {
-				const answer = await this.root.commit((tx) => tx.entry(AssistantEntry, settled.answer!), ctx);
-				return answerText(answer as { model?: unknown[] } | undefined);
-			}
-			return `run ended without an answer: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`;
+			view?.settled(replyKey(Number(submission.id), settled));
 		} finally {
 			await watch?.stop();
 		}
@@ -389,6 +398,7 @@ export class Agent {
 	 * Every input submission of the root conversation with id > since, ascending — the
 	 * journal, as the delivery sweep's source of truth (src/forward.ts). Non-input
 	 * submissions (memory writes, continues) are skipped: only inputs are owed a reply.
+	 * Every state an input can be in reaches the sweep (`deliveryInput`).
 	 */
 	async inputsSince(since: number): Promise<DeliveryInput[]> {
 		// The walk starts at the conversation's first submission every time: pi-durable's
@@ -401,13 +411,7 @@ export class Agent {
 			const page = await this.storage.scanSubmissions({ conversationId: this.root.id, order: "ascending" }, 200, cursor, ctx);
 			for (const submission of page.items) {
 				if (submission.type !== "input" || Number(submission.id) <= since) continue;
-				if (submission.status === "done") {
-					out.push({ id: Number(submission.id), requestId: submission.requestId, status: "done", answerId: Number(submission.answer) });
-				} else if (submission.status === "unanswered") {
-					out.push({ id: Number(submission.id), requestId: submission.requestId, status: "unanswered", reason: submission.reason, detail: submission.detail });
-				} else {
-					out.push({ id: Number(submission.id), requestId: submission.requestId, status: submission.status });
-				}
+				out.push(deliveryInput(submission));
 			}
 			if (!page.next) return out;
 			cursor = page.next;

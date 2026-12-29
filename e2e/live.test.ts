@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { MessageFlags } from "discord.js";
-import { APRON_ROOM, OWNER_ID, STRANGER_ID, REPO_ROOT, FakeApron, FakeDiscord, FakeModelServer, FakeTts, rmProfile, spawnBot, until } from "./fakes.js";
+import { APRON_ROOM, DM_CHANNEL_ID, OWNER_ID, STRANGER_ID, REPO_ROOT, FakeApron, FakeDiscord, FakeModelServer, FakeTts, rmProfile, spawnBot, until } from "./fakes.js";
 
 /** Every inbound message is summarized after the turn (over 512 bytes, the tree builds from it). */
 const longMessage = (topic: string) =>
@@ -14,6 +15,20 @@ const longMessage = (topic: string) =>
 	"last week, and the piano needs tuning before the end of the month. Please acknowledge all of this.";
 
 const cursorFile = (profile: string) => join(REPO_ROOT, "data", "profiles", profile, "delivery-cursor.json");
+
+/** The journal's status of one input submission — read-only, while the bot holds the database — which is what the sweep reads. */
+function journalStatus(profile: string, requestId: string): string | undefined {
+	try {
+		const db = new DatabaseSync(join(REPO_ROOT, "data", "profiles", profile, "agent.sqlite"), { readOnly: true });
+		try {
+			return (db.prepare("SELECT status FROM submissions WHERE request_id = ?").get(requestId) as { status?: string } | undefined)?.status;
+		} finally {
+			db.close();
+		}
+	} catch {
+		return undefined; // not there yet, or mid-checkpoint: the poll asks again
+	}
+}
 
 interface Fakes {
 	model: FakeModelServer;
@@ -518,6 +533,39 @@ test("e2e: voice service down — a speakable reply arrives as text, and nothing
 	} finally {
 		await bot.stop().catch(() => {});
 		await Promise.all([model.close(), discord.close(), apron.close()]);
+		rmProfile(profile);
+	}
+});
+
+test("e2e: a message queued behind a failed run gets its own turn at once — it is never left waiting for the next admission", { timeout: 120_000 }, async () => {
+	const profile = "e2e-queued-behind-failure";
+	rmProfile(profile);
+	const { model, discord } = await startFakes(false);
+	const bot = spawnBot({ profile, modelPort: model.port, discordPort: discord.port });
+	try {
+		await bot.waitUp();
+		await until(() => discord.identifies >= 1, "the gateway IDENTIFY");
+		// Run 1 is held at its request while a second message arrives, so that one queues behind it; run 1 then fails (a 400 is not retried).
+		const hold = Promise.withResolvers<void>();
+		model.chatHold = hold.promise;
+		model.failChats = 1;
+		discord.sendDm(OWNER_ID, "first message");
+		await until(() => model.chatRequests.length === 1, "run 1's request, held", 30_000, () => bot.output);
+		model.chatReply = () => "REPLY-SECOND";
+		const second = discord.sendDm(OWNER_ID, "second message");
+		// The journal, not the log line before the admission, is the proof that it queued behind run 1.
+		await until(() => journalStatus(profile, `discord:${DM_CHANNEL_ID}:${second}`) === "queued", "the second message queued behind run 1", 30_000, () => bot.output);
+		hold.resolve();
+		// The failed run's chat is told in plain words…
+		await until(() => discord.textMessages.some((m) => m.content.startsWith("run ended without an answer: model_error")), "the failure notice", 30_000, () => bot.output);
+		// …and the message queued behind it runs at once, instead of waiting for someone to write again.
+		await until(() => discord.textMessages.some((m) => m.content === "REPLY-SECOND"), "the queued message's reply", 30_000, () => bot.output);
+		assert.equal(model.chatRequests.length, 2, "one request for each run");
+		const code = await bot.stop();
+		assert.equal(code, 0);
+	} finally {
+		await bot.stop().catch(() => {});
+		await closeFakes({ model, discord });
 		rmProfile(profile);
 	}
 });

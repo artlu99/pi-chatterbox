@@ -1,4 +1,5 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
+import type { SubmissionRecord } from "@earendil-works/pi-durable";
 import { redact } from "./redact.js";
 import type { OutboundReply, ReplyTag, Transport } from "./transport/types.js";
 import { deliverReply, voiceFor } from "./deliver.js";
@@ -9,17 +10,60 @@ const SWEEP_MS = 10_000;
 /** Failed sweeps tolerated for one input before it is given up on, so a permanently dead chat cannot block every other one. */
 const GIVE_UP_AFTER_SWEEPS = 5;
 
-/** One input submission of the root conversation, as the delivery sweep sees it. */
-export interface DeliveryInput {
-	readonly id: number;
-	/** The inbound idempotency key `transport:chatId:messageId` — names the chat the reply is owed to. */
-	readonly requestId?: string;
-	readonly status: "queued" | "placed" | "done" | "unanswered";
-	/** EntryId of the committed answer, when status is "done". */
-	readonly answerId?: number;
-	/** Why a run ended without an answer, when status is "unanswered". */
-	readonly reason?: string;
-	readonly detail?: unknown;
+/**
+ * One input submission of the root conversation, as the delivery sweep sees it: every state of
+ * an input's durable lifecycle (pi-durable's `SubmissionRecord`, `type: "input"`) is a member.
+ * `requestId` is the inbound idempotency key `transport:chatId:messageId`, which names the one
+ * chat the reply is owed to (`chatIdOf`).
+ *
+ *   queued ──▶ placed ──▶ done (answer)          delivered under `a<answer entry>`
+ *                     └─▶ unanswered (reason)    told in plain words, under `u<submission id>`
+ *
+ * `queued` (admitted, not yet in the transcript) and `placed` (in it, owned by a running run) are
+ * both still owed, and both stop the sweep: runs are sequential, so every later reply waits too.
+ */
+export type DeliveryInput =
+	| { readonly id: number; readonly requestId?: string; readonly status: "queued" }
+	| { readonly id: number; readonly requestId?: string; readonly status: "placed" }
+	| { readonly id: number; readonly requestId?: string; readonly status: "done"; readonly answer: number }
+	| { readonly id: number; readonly requestId?: string; readonly status: "unanswered"; readonly reason: string; readonly detail?: unknown };
+
+/** One of pi-durable's input records: the journal's own state, which the sweep's view is built from. */
+export type InputRecord = Extract<SubmissionRecord, { readonly type: "input" }>;
+
+/**
+ * The journal's record of one input as the sweep takes it — a switch over every status pi-durable
+ * gives an input, so one it grows fails the typecheck here instead of falling through the sweep as
+ * an unanswered run.
+ */
+export function deliveryInput(record: InputRecord): DeliveryInput {
+	const base = { id: Number(record.id), requestId: record.requestId };
+	const { status } = record;
+	switch (status) {
+		case "queued":
+		case "placed":
+			return { ...base, status };
+		case "done":
+			return { ...base, status, answer: Number(record.answer) };
+		case "unanswered":
+			return { ...base, status, reason: record.reason, detail: record.detail };
+		default:
+			return assertNever(status);
+	}
+}
+
+function assertNever(value: never): never {
+	throw new Error(`unhandled state: ${String(value)}`);
+}
+
+/**
+ * The key a reply is delivered under, from how its submission settled: `a<answer entry>` for an
+ * answered input, `u<submission id>` for a run that ended without one. Derived here alone, on both
+ * sides of the journal — the run's end tells it to its live message (`Agent.ask`) and the sweep
+ * delivers under it — so a live message is settled by the reply that owes it and by nothing else.
+ */
+export function replyKey(id: number, settled: { readonly status: string; readonly answer?: number }): string {
+	return settled.status === "done" ? `a${settled.answer ?? id}` : `u${id}`;
 }
 
 /** The message a request id answers — its last part — for a channel that quotes what it replies to. */
@@ -71,8 +115,8 @@ export interface ForwarderOptions {
  * triggers the sweep right after its `ask()` (the normal path, immediate); answers that
  * settle with nobody waiting are caught by the interval.
  *
- * With several channels, every reply goes to each of them at once (see `everywhere`): the voice
- * is synthesized once, and each transport then sends in parallel, encoding the audio its own way.
+ * With several channels, every reply goes to the one its message came from, and to no other
+ * (origin-only): the voice is synthesized once for it, and the transport encodes it its own way.
  */
 export class Forwarder {
 	private cursor = 0;
@@ -146,8 +190,8 @@ export class Forwarder {
 						} else if (input.status === "done") {
 							// Redacted before anything is made of it: the voice would otherwise speak what the text cannot say.
 							// Origin-only: the reply belongs to the channel its message came from, and to no other.
-							const text = input.answerId === undefined ? "(empty answer)" : redact(await this.opts.entryText(input.answerId));
-							const key = `a${input.answerId ?? input.id}`; // names the reply across redeliveries: a channel that dedupes posts it once
+							const text = redact(await this.opts.entryText(input.answer));
+							const key = replyKey(input.id, input); // names the reply across redeliveries: a channel that dedupes posts it once
 							const replyTo = messageIdOf(input.requestId);
 							const tts = this.opts.tts;
 							// A textFirstThenVoice channel (Apron) has every message tagged for a client that pairs a
@@ -175,13 +219,14 @@ export class Forwarder {
 								});
 							}
 						} else {
-							// The chat gets plain words: a string detail is the provider's own message and
-							// rides along; an object detail is raw provider JSON — logged, not bubbled.
+							// Unanswered — the one status left once queued, placed and done are told apart. The chat gets
+							// plain words: a string detail is the provider's own message and rides along; an object
+							// detail is raw provider JSON — logged, not bubbled.
 							const plain = typeof input.detail === "string" && input.detail;
 							if (!plain && input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
 							const notice = redact(`run ended without an answer: ${input.reason}${plain ? ` (${input.detail})` : ""}`);
 							const quoted = messageIdOf(input.requestId);
-							await origin.send(chatId, notice, { key: `u${input.id}`, replyTo: quoted, tag: origin.textFirstThenVoice ? { seq: input.id, part: "text", voice: "none" } : undefined });
+							await origin.send(chatId, notice, { key: replyKey(input.id, input), replyTo: quoted, tag: origin.textFirstThenVoice ? { seq: input.id, part: "text", voice: "none" } : undefined });
 						}
 					} catch (error) {
 						const why = error instanceof Error ? error.message : String(error);

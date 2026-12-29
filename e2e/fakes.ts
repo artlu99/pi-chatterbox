@@ -22,7 +22,7 @@ export const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const BOT_ID = "900000000000000001";
 export const OWNER_ID = "900000000000000002";
 export const STRANGER_ID = "900000000000000003";
-const DM_CHANNEL_ID = "900000000000000010";
+export const DM_CHANNEL_ID = "900000000000000010";
 
 const BOT_USER = { id: BOT_ID, username: "juno-e2e", discriminator: "0001", global_name: "juno-e2e", bot: true, avatar: null, public_flags: 0 };
 const OWNER_USER = { id: OWNER_ID, username: "owner-e2e", discriminator: "0002", global_name: "owner-e2e", bot: false, avatar: null, public_flags: 0 };
@@ -105,6 +105,10 @@ export class FakeModelServer {
 	chatPaceMs = 0;
 	/** The reply for a summarizer request (cut to 512 bytes by asLine in production). */
 	summaryReply = "MEM-LINE user exchange noted";
+	/** How many chat requests to answer with a 400 — which pi-ai does not retry, so the run fails at once — before answering normally again. */
+	failChats = 0;
+	/** While set, a chat request waits on it before it is answered: a run is held on while other messages arrive. */
+	chatHold: Promise<void> | undefined;
 
 	constructor(private readonly options: { refuseKey?: boolean } = {}) {
 		this.server = createServer((req, res) => void this.handle(req, res));
@@ -128,6 +132,13 @@ export class FakeModelServer {
 		};
 		const summarizer = body.system?.[0]?.text?.startsWith(SUMMARIZER_PROMPT_PREFIX) ?? false;
 		(summarizer ? this.summaryRequests : this.chatRequests).push(body as Record<string, unknown>);
+		if (!summarizer) {
+			if (this.chatHold) await this.chatHold;
+			if (this.failChats > 0) {
+				this.failChats--;
+				return json(res, 400, { error: { type: "invalid_request_error", message: "e2e forced failure" } });
+			}
+		}
 		const text = summarizer ? this.summaryReply : this.chatReply(body as Record<string, unknown>);
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		if (summarizer || this.chatPaceMs <= 0) return void res.end(this.sse(text));
