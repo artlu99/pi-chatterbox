@@ -233,15 +233,22 @@ test("e2e: two channels at once — a reply goes only to the channel it was aske
 		assert.equal(apron.uploads.length, 0, "no audio anywhere but the origin");
 		assert.equal(discord.textMessages.length, 1, "no text duplicate on Discord either");
 
-		// Spoken prose asked on Apron: Apron's MP3 upload, with the audio's key and no transcript beside it.
+		// Spoken prose asked on Apron: the reply's text at once, then Apron's MP3 upload as its own message — the audio's key, no transcript beside it.
 		const apronSpoken = "This reply is spoken on Apron alone.";
 		model.chatReply = () => apronSpoken;
 		const askedSpoken = apron.sendRoomMessage(OWNER_ID, longMessage("Speak on Apron"));
 		await until(() => apron.uploads.length === 1, "the voice reply on Apron");
 		assert.equal(apron.uploads[0]!.contentType, "audio/mpeg");
 		assert.ok(apron.uploads[0]!.bytes.subarray(0, 3).toString("latin1") === "ID3" || apron.uploads[0]!.bytes[0] === 0xff, "a real MP3 from ffmpeg");
-		assert.deepEqual(apron.posts[1], { requestId: apron.posts[1]!.requestId, roomId: APRON_ROOM, replyTo: askedSpoken, body: { embeds: [{ kind: "upload", title: "reply.mp3" }] } });
-		assert.match(apron.posts[1]!.requestId ?? "", /^audio-a\d+\.[\w-]{12}$/, "the same reply's key, finished with a digest of what it posts");
+		assert.equal(apron.posts.length, 3, "the settled text, then the voice note beside it");
+		assert.equal(apron.posts[1]!.body.text, apronSpoken);
+		const seq = apron.posts[1]!.body.pi?.seq;
+		assert.ok(Number.isInteger(seq), "the text carries the reply's number");
+		assert.deepEqual(apron.posts[1]!.body.pi, { seq, part: "text", voice: "pending" }, "and says a voice will follow");
+		assert.match(apron.posts[1]!.requestId ?? "", /^a\d+\.[\w-]{12}$/, "the text settles at once, named by the reply's key");
+		assert.deepEqual(apron.posts[2]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }], pi: { seq, part: "voice" } }, "the note: the audio alone, tagged as the voice under the same number");
+		assert.equal(apron.posts[2]!.replyTo, apron.messageIds[1], "quoting its text, not the question");
+		assert.match(apron.posts[2]!.requestId ?? "", /^audio-a\d+\.[\w-]{12}$/, "the same reply's key, finished with a digest of what it posts");
 		assert.deepEqual(tts.spoken, [spoken, apronSpoken], "one synthesis per reply, for its origin");
 		assert.equal(discord.voiceMessages.length, 1, "Discord keeps its own and gets none of Apron's");
 
@@ -254,7 +261,7 @@ test("e2e: two channels at once — a reply goes only to the channel it was aske
 	}
 });
 
-test("e2e: a run is shown live on Apron — its thinking streams into one message, which the voice reply then settles", { timeout: 150_000 }, async () => {
+test("e2e: a run is shown live on Apron — its thinking streams into one message, which the reply's text settles at once, a voice note following as its own message", { timeout: 150_000 }, async () => {
 	const profile = "e2e-live-text";
 	rmProfile(profile);
 	const model = new FakeModelServer();
@@ -276,13 +283,19 @@ test("e2e: a run is shown live on Apron — its thinking streams into one messag
 			[[APRON_ROOM, asked, "Thinking…\n\n", "append"]],
 			"the live message alone, quoting the question",
 		);
-		// The reply settles that message: one save leaves the trace out and adds the audio, and nothing else is posted.
-		await until(() => apron.uploads.length === 1, "the voice reply");
-		assert.equal(apron.posts.length, 1, "no second post: the message that showed the run is the reply");
-		assert.equal(apron.saves.length, 1);
+		// The reply's text settles that message at once: one save leaves the trace out, and the voice
+		// note follows as its own message beside the settled text.
+		await until(() => apron.saves.length === 1, "the reply's text settling the live message");
 		assert.equal(apron.saves[0]!.messageId, apron.messageIds[0]);
-		assert.deepEqual(apron.saves[0]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }] });
-		assert.match(apron.saves[0]!.requestId ?? "", /^audio-a\d+\.[\w-]{12}$/, "named by the reply's key, as a post of it would be");
+		const seq = apron.saves[0]!.body?.pi?.seq;
+		assert.ok(Number.isInteger(seq), "the text carries the reply's number");
+		assert.deepEqual(apron.saves[0]!.body, { text: spoken, format: "markdown", pi: { seq, part: "text", voice: "pending" } }, "and says a voice will follow");
+		assert.match(apron.saves[0]!.requestId ?? "", /^text-a\d+\.[\w-]{12}$/, "the settle named by the reply's key");
+		await until(() => apron.uploads.length === 1, "the voice note following as its own message");
+		assert.equal(apron.posts.length, 2, "nothing between: the trace message, then the voice note");
+		assert.deepEqual(apron.posts[1]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }], pi: { seq, part: "voice" } }, "the audio alone, tagged as the voice under the same number");
+		assert.equal(apron.posts[1]!.replyTo, apron.messageIds[0], "quoting the message that became the text");
+		assert.match(apron.posts[1]!.requestId ?? "", /^audio-a\d+\.[\w-]{12}$/, "the voice note named by the reply's key, as a post of it would be");
 		assert.equal(apron.uploads[0]!.contentType, "audio/mpeg");
 		assert.deepEqual(tts.spoken, [spoken], "synthesized once");
 		const code = await bot.stop();
@@ -334,7 +347,7 @@ test("e2e: what arrived on Apron while the agent was down is answered in one tur
 				JSON.stringify(model.chatRequests[0]!.messages),
 				/\(3 messages sent while you were away, oldest first\)[\s\S]*missed number 1[\s\S]*missed number 2[\s\S]*missed number 3/,
 			);
-			assert.deepEqual(apron.posts[0], { requestId: apron.posts[0]!.requestId, roomId: APRON_ROOM, replyTo: undefined, body: { text: "CAUGHT-UP", format: "markdown" } }); // a folded turn quotes nothing
+			assert.deepEqual(apron.posts[0], { requestId: apron.posts[0]!.requestId, roomId: APRON_ROOM, replyTo: undefined, body: { text: "CAUGHT-UP", format: "markdown", pi: { seq: apron.posts[0]!.body.pi?.seq, part: "text", voice: "none" } } }); // a folded turn quotes nothing; voice is off, and the text says so
 			assert.equal(JSON.parse(readFileSync(cursor, "utf8")).position, String(base + 10));
 			assert.equal(await bot2.stop(), 0);
 		} finally {
@@ -372,11 +385,12 @@ test("e2e: a thumbs-up on the agent's own voice reply on Apron is registered, no
 		const answers = ["I'm Juno.", "Cold, and getting colder.", "Warmer, they say."];
 		model.chatReply = () => answers.shift()!;
 		const asked = apron.sendRoomMessage(OWNER_ID, "what is your name?");
-		await until(() => apron.posts.length === 1 && apron.uploads.length === 1, "the voice answer");
+		await until(() => apron.posts.length === 2 && apron.uploads.length === 1, "the voice answer");
 		assert.equal(tts.spoken.at(-1), "I'm Juno.");
-		assert.deepEqual(apron.posts[0]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }] }, "the room carries audio only: its words are nowhere on the wire");
+		assert.equal(apron.posts[0]!.body.text, "I'm Juno.", "the text lands first");
+		assert.deepEqual(apron.posts[1]!.body, { embeds: [{ kind: "upload", title: "reply.mp3" }], pi: { seq: apron.posts[0]!.body.pi?.seq, part: "voice" } }, "the voice note carries the audio alone: no transcript of its own");
 		const typing = apron.typing.length;
-		const voice = apron.messageIds[0]!;
+		const voice = apron.messageIds[1]!;
 
 		// The owner's thumbs-up on that voice reply, then a second emoji on it: registered quietly. Nothing
 		// runs, nothing is posted, nothing shows.
@@ -387,27 +401,27 @@ test("e2e: a thumbs-up on the agent's own voice reply on Apron is registered, no
 		apron.sendReaction(OWNER_ID, asked, ["❤️"]);
 		await new Promise((resolve) => setTimeout(resolve, 1500));
 		assert.equal(model.chatRequests.length, 1, "a note starts no turn");
-		assert.equal(apron.posts.length, 1, "and is owed no reply");
+		assert.equal(apron.posts.length, 2, "and is owed no reply");
 		assert.deepEqual(apron.typing.slice(typing), [], "and shows no typing");
 		assert.match(bot.output, /\[apron\/general\] 900000000000000002: \(900000000000000002 reacted 👍 to your message: "I'm Juno\."\) — noted for the next turn, not answered\n/);
 
 		// The owner's next message in that room is the turn that is told — once, as the set ended up. Its reply answers the message and quotes it, as any reply does.
 		const next = apron.sendRoomMessage(OWNER_ID, "and the weather?");
-		await until(() => apron.posts.length === 2 && apron.uploads.length === 2, "the answer to the message", 30_000, () => bot.output);
+		await until(() => apron.posts.length === 4 && apron.uploads.length === 2, "the answer to the message", 30_000, () => bot.output);
 		assert.equal(model.chatRequests.length, 2);
 		const told = JSON.stringify(model.chatRequests[1]!.messages);
 		// In the request's JSON the quote marks inside the note are escaped; the note and the message are one input.
 		// The request is JSON, so the note's quote marks are escaped there; the note and the message are one input.
 		assert.match(told, /\(900000000000000002 reacted 👍 🎉 to your message: \\?"I'm Juno\\?\.\\?"\)\\nand the weather\?/, "the note in front of the message");
 		assert.doesNotMatch(told, /reacted ❤/, "never a stranger's, nor one on the owner's own message");
-		assert.equal(apron.posts[1]!.replyTo, next, "the reply quotes the message");
+		assert.equal(apron.posts[2]!.replyTo, next, "the reply's text quotes the message");
 		assert.equal(tts.spoken.at(-1), "Cold, and getting colder.");
 
 		// A thumbs-up given and taken back before the next turn is never told.
 		apron.sendReaction(OWNER_ID, voice, ["❤️"]);
 		apron.sendReaction(OWNER_ID, voice, []);
 		apron.sendRoomMessage(OWNER_ID, "and tomorrow?");
-		await until(() => apron.posts.length === 3, "the last answer", 30_000, () => bot.output);
+		await until(() => apron.posts.length === 6, "the last answer", 30_000, () => bot.output);
 		assert.equal(model.chatRequests.length, 3);
 		assert.doesNotMatch(JSON.stringify(model.chatRequests[2]!.messages), /reacted ❤/, "the note was taken back");
 		const code = await bot.stop();

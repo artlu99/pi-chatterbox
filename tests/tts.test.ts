@@ -486,6 +486,14 @@ test("speak: a service that accepts the request and never answers is given up on
 	}
 });
 
+test("wouldSpeak: the gate and the speakable text decide before any request, as speak then does", () => {
+	const tts = new PocketTts({ url: "http://localhost:8000" });
+	assert.equal(tts.wouldSpeak("The capital of France is Paris."), true);
+	assert.equal(tts.wouldSpeak("See https://example.com"), false, "a link stays text");
+	assert.equal(tts.wouldSpeak("- one\n- two"), false, "a list stays text");
+	assert.equal(tts.wouldSpeak(""), false, "nothing speakable");
+});
+
 test("speak: every synthesis carries the timeout, and the default is the code constant", async () => {
 	const saved = globalThis.fetch;
 	const signals: AbortSignal[] = [];

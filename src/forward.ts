@@ -1,6 +1,6 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { redact } from "./redact.js";
-import type { OutboundReply, Transport } from "./transport/types.js";
+import type { OutboundReply, ReplyTag, Transport } from "./transport/types.js";
 import { deliverReply, voiceFor } from "./deliver.js";
 import type { PocketTts } from "./tts.js";
 
@@ -63,7 +63,8 @@ export interface ForwarderOptions {
  * the reply forever (2026-12-16: a watch-mode self-restart killed two answered messages
  * mid-delivery; their text was committed, never sent). The journal, not the handler, is
  * now the source of truth: a sweep walks settled input submissions past a durable cursor
- * and delivers each in order — voice-first via deliverReply, audio synthesized at
+ * and delivers each in order — voice-first via deliverReply (a textFirstThenVoice channel: its
+ * text at once, the voice note after, each tagged with the submission's id), audio synthesized at
  * delivery time (deterministic voice gate, regenerated per attempt; audio never enters
  * the journal). Crash before the send: the next boot's sweep delivers. Crash between
  * send and cursor write: one duplicate — the honest price of at-least-once. The handler
@@ -146,12 +147,33 @@ export class Forwarder {
 							// Redacted before anything is made of it: the voice would otherwise speak what the text cannot say.
 							// Origin-only: the reply belongs to the channel its message came from, and to no other.
 							const text = input.answerId === undefined ? "(empty answer)" : redact(await this.opts.entryText(input.answerId));
-							await deliverReply(origin, chatId, {
-								text,
-								audio: this.opts.tts && origin.voice ? await voiceFor(this.opts.tts, text) : null,
-								key: `a${input.answerId ?? input.id}`, // names the reply across redeliveries: a channel that dedupes posts it once
-								replyTo: messageIdOf(input.requestId),
-							});
+							const key = `a${input.answerId ?? input.id}`; // names the reply across redeliveries: a channel that dedupes posts it once
+							const replyTo = messageIdOf(input.requestId);
+							const tts = this.opts.tts;
+							// A textFirstThenVoice channel (Apron) has every message tagged for a client that pairs a
+							// reply's text with its voice note: both under the submission's id, the text saying whether
+							// a voice will follow. The gate runs here, so that is known before the text leaves; only a
+							// synthesis or a send that fails later leaves a "pending" unanswered (the client's timeout).
+							const tag: ReplyTag | undefined = origin.textFirstThenVoice
+								? { seq: input.id, part: "text", voice: tts && origin.voice && tts.wouldSpeak(text) ? "pending" : "none" }
+								: undefined;
+							if (tag?.voice === "pending") {
+								// The text settles at once — the live trace message becomes it without waiting for
+								// synthesis — and the voice note follows as its own message under the same key: a sweep
+								// that retries a failed voice finds the text already out (the channel remembers it) and
+								// posts nothing twice.
+								await deliverReply(origin, chatId, { text, audio: null, key, replyTo, tag });
+								const audio = tts ? await voiceFor(tts, text) : null;
+								if (audio) await origin.deliver(chatId, { text, audio, key, replyTo, tag: { seq: input.id, part: "voice" } });
+							} else {
+								await deliverReply(origin, chatId, {
+									text,
+									audio: !tag && tts && origin.voice ? await voiceFor(tts, text) : null, // a tagged text is one no voice follows
+									key,
+									replyTo,
+									tag,
+								});
+							}
 						} else {
 							// The chat gets plain words: a string detail is the provider's own message and
 							// rides along; an object detail is raw provider JSON — logged, not bubbled.
@@ -159,7 +181,7 @@ export class Forwarder {
 							if (!plain && input.detail !== undefined) console.warn(`[delivery] submission ${input.id} failed: ${input.reason} ${JSON.stringify(input.detail)}`);
 							const notice = redact(`run ended without an answer: ${input.reason}${plain ? ` (${input.detail})` : ""}`);
 							const quoted = messageIdOf(input.requestId);
-							await origin.send(chatId, notice, { key: `u${input.id}`, replyTo: quoted });
+							await origin.send(chatId, notice, { key: `u${input.id}`, replyTo: quoted, tag: origin.textFirstThenVoice ? { seq: input.id, part: "text", voice: "none" } : undefined });
 						}
 					} catch (error) {
 						const why = error instanceof Error ? error.message : String(error);

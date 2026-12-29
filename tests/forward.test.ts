@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chatIdOf, Forwarder, messageIdOf, type DeliveryInput } from "../src/forward.js";
 import type { PocketTts } from "../src/tts.js";
-import type { Transport, VoiceAudio } from "../src/transport/types.js";
+import type { ReplyTag, Transport, VoiceAudio } from "../src/transport/types.js";
 
 /** A journal stub: fixed submissions, `inputsSince` filters like the real scan would. */
 function journal(inputs: DeliveryInput[]) {
@@ -19,21 +19,22 @@ function seed(dir: string, lastDelivered = 0): string {
 	return cursorFile;
 }
 
-function fakeTransport(options: { failSend?: boolean; name?: string } = {}) {
-	const sent: Array<{ kind: "text" | "voice"; chatId: string; text?: string; name?: string }> = [];
+function fakeTransport(options: { failSend?: boolean; name?: string; textFirstThenVoice?: boolean } = {}) {
+	const sent: Array<{ kind: "text" | "voice"; chatId: string; text?: string; name?: string; tag?: ReplyTag }> = [];
 	const transport: Transport = {
 		name: options.name ?? "discord",
 		context: "",
 		voice: true,
-		send: async (chatId, text) => {
+		textFirstThenVoice: options.textFirstThenVoice,
+		send: async (chatId, text, reply) => {
 			if (options.failSend) throw new Error("transport down");
-			sent.push({ kind: "text", chatId, text });
+			sent.push({ kind: "text", chatId, text, ...(reply?.tag ? { tag: reply.tag } : {}) });
 		},
 		deliver: async (chatId, reply) => {
 			if (options.failSend) throw new Error("transport down");
 			// A channel's own ladder, in short: its voice when there is audio, else the text.
-			if (reply.audio) sent.push({ kind: "voice", chatId, name: reply.audio.name });
-			else sent.push({ kind: "text", chatId, text: reply.text });
+			if (reply.audio) sent.push({ kind: "voice", chatId, name: reply.audio.name, ...(reply.tag ? { tag: reply.tag } : {}) });
+			else sent.push({ kind: "text", chatId, text: reply.text, ...(reply.tag ? { tag: reply.tag } : {}) });
 		},
 		stop: async () => {},
 		start: async () => {},
@@ -44,7 +45,9 @@ function fakeTransport(options: { failSend?: boolean; name?: string } = {}) {
 const audio: VoiceAudio = { data: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", name: "reply.wav" };
 
 /** A TTS stub whose generation always succeeds — voice-first delivery for the tests that expect a bubble. */
-const tts = { speak: async () => audio } as unknown as PocketTts;
+const tts = { speak: async () => audio, wouldSpeak: () => true } as unknown as PocketTts;
+/** One whose gate refuses every reply (a link, a list): text goes out, tagged as having no voice. */
+const gated = { speak: async () => audio, wouldSpeak: () => false } as unknown as PocketTts;
 
 test("chatIdOf: reads the chat out of the idempotency key, refusing other transports", () => {
 	assert.equal(chatIdOf("discord:900000000000000010:42", "discord"), "900000000000000010");
@@ -81,6 +84,52 @@ test("sweep: delivers owed answers voice-first, in order, and persists the curso
 	// A second sweep owes nothing: the cursor is where the journal ends.
 	await forwarder.sweep();
 	assert.equal(sent.length, 2);
+});
+
+/** Opens a forwarder over one journal and sweeps it once; the seeded cursor leaves `inputs` owed. */
+async function swept(inputs: DeliveryInput[], options: { tts?: PocketTts; textFirstThenVoice?: boolean } = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "forward-"));
+	const cursorFile = seed(dir);
+	const { transport, sent } = fakeTransport({ name: "apron", textFirstThenVoice: options.textFirstThenVoice });
+	const forwarder = await Forwarder.open({ inputsSince: journal(inputs), entryText: async (id) => `answer-${id}`, transports: [transport], tts: options.tts, cursorFile });
+	await forwarder.sweep();
+	return { sent, cursor: JSON.parse(readFileSync(cursorFile, "utf8")).lastDelivered as number };
+}
+
+const answer: DeliveryInput = { id: 3, requestId: "apron:general:42", status: "done", answerId: 100 };
+
+test("sweep: a textFirstThenVoice channel settles its text at once, tagged with the submission's number, and the voice note follows under the same one", async () => {
+	const { sent, cursor } = await swept([answer], { tts, textFirstThenVoice: true });
+	assert.deepEqual(sent, [
+		{ kind: "text", chatId: "general", text: "answer-100", tag: { seq: 3, part: "text", voice: "pending" } },
+		{ kind: "voice", chatId: "general", name: "reply.wav", tag: { seq: 3, part: "voice" } },
+	]);
+	assert.equal(cursor, 3);
+});
+
+test("sweep: a textFirstThenVoice channel keeps its text when the voice fails — the answer is not lost to TTS, and its tag is left pending", async () => {
+	const failing = { speak: async () => { throw new Error("tts down"); }, wouldSpeak: () => true } as unknown as PocketTts;
+	const { sent, cursor } = await swept([answer], { tts: failing, textFirstThenVoice: true });
+	assert.deepEqual(sent, [{ kind: "text", chatId: "general", text: "answer-100", tag: { seq: 3, part: "text", voice: "pending" } }]);
+	assert.equal(cursor, 3, "nothing is retried: a synthesis that failed is a voice that will not come");
+});
+
+test("sweep: a reply the gate keeps from voice, or voice off altogether, goes out once on a textFirstThenVoice channel, tagged as having no voice", async () => {
+	const none = { seq: 3, part: "text", voice: "none" } as ReplyTag;
+	const gatedSent = (await swept([answer], { tts: gated, textFirstThenVoice: true })).sent;
+	assert.deepEqual(gatedSent, [{ kind: "text", chatId: "general", text: "answer-100", tag: none }], "the gate ran before the text left");
+	const voiceOff = (await swept([answer], { textFirstThenVoice: true })).sent;
+	assert.deepEqual(voiceOff, [{ kind: "text", chatId: "general", text: "answer-100", tag: none }]);
+});
+
+test("sweep: a textFirstThenVoice channel tags a failed turn's notice too — text with no voice, numbered in the same series", async () => {
+	const { sent } = await swept([{ id: 2, requestId: "apron:general:41", status: "unanswered", reason: "model_error" }], { tts, textFirstThenVoice: true });
+	assert.deepEqual(sent, [{ kind: "text", chatId: "general", text: "run ended without an answer: model_error", tag: { seq: 2, part: "text", voice: "none" } }]);
+});
+
+test("sweep: no other channel is handed a tag — its replies go out voice-first, untagged", async () => {
+	const { sent } = await swept([answer], { tts });
+	assert.deepEqual(sent, [{ kind: "voice", chatId: "general", name: "reply.wav" }]);
 });
 
 test("sweep: an unanswered input notifies the chat as text — a string detail rides along, a JSON one is logged only", async () => {

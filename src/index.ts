@@ -152,7 +152,8 @@ async function main(): Promise<void> {
 
 	// Durable delivery (src/forward.ts): the journal, not the handler, is the source of truth
 	// for what a chat is owed. The sweep walks settled inputs past a cursor file and delivers
-	// each voice-first; a crash anywhere between the answer's commit and its send only delays
+	// each voice-first (Apron: its text at once, the voice note after); a crash anywhere between
+	// the answer's commit and its send only delays
 	// delivery to the next boot or the next sweep tick.
 	const forwarder = await Forwarder.open({
 		inputsSince: (since) => agent.inputsSince(since),
@@ -235,7 +236,7 @@ async function main(): Promise<void> {
 			);
 			transport.endTyping?.(msg.chatId); // the turn is over; voice synthesis and delivery run silent
 			console.log(`[${transport.name}/${msg.chatId}] replied in ${((Date.now() - started) / 1000).toFixed(1)} s`);
-			// The sweep delivers this answer (and anything else the journal owes), voice-first.
+			// The sweep delivers this answer (and anything else the journal owes), voice-first — Apron: text first, the voice note after.
 			await forwarder.sweep();
 		} catch (err) {
 			console.error("[agent] failed:", err);

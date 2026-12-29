@@ -364,8 +364,8 @@ test("e2e imgnAI: a wallet turn asked on Discord and on Apron is answered on eac
 					assert.equal(apron.trace[0]!.writes.join("").trim(), "", "and no thinking or text was written to it");
 					assert.deepEqual(
 						apron.saves.map((save) => [save.messageId, save.body]),
-						[[apron.messageIds[0], { text: "IMGNAI-REPLY", format: "markdown" }]],
-						"one save settles that message into the reply, and nothing else is posted",
+						[[apron.messageIds[0], { text: "IMGNAI-REPLY", format: "markdown", pi: { seq: apron.saves[0]!.body?.pi?.seq, part: "text", voice: "none" } }]],
+						"one save settles that message into the reply — tagged, voice off — and nothing else is posted",
 					);
 					assert.equal(fakes.discord.textMessages.length, 1, "nothing of an Apron reply reaches Discord");
 					assert.equal(fakes.imgn.chatRequests.length, 2, "one call per turn, both unstreamed");

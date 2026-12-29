@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ApronTransport, classify, classifyReaction, type Allow, type ApronMessage, type ApronReactions, type ApronSocket } from "../../src/transport/apron.js";
-import type { InboundMessage } from "../../src/transport/types.js";
+import type { InboundMessage, OutboundReply } from "../../src/transport/types.js";
 
 const ME = "bot-1";
 const OWNER = "owner-1";
@@ -787,6 +787,69 @@ test("liveReply: the voice reply settles the live message — one save drops the
 	} finally {
 		undo();
 	}
+});
+
+test("textFirstThenVoice: the tagged text settles the live message, and the voice note follows as its own message quoting that text — each carrying the reply's number", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const h = harness();
+		await h.start();
+		const live = await liveIn(h);
+		live.settled("a487");
+		const tag = { seq: 487, part: "text", voice: "pending" } as const;
+		await h.transport.deliver("general", { text: "the answer", audio: null, key: "a487", replyTo: "1797550178580", tag });
+		await h.transport.deliver("general", { text: "the answer", audio: wav(), key: "a487", replyTo: "1797550178580", tag: { seq: 487, part: "voice" } });
+		const [, save, post] = h.server.sockets[0]!.requests("message");
+		assert.equal(save!.params?.message_id, "501", "the text settles the live message, quoting the question");
+		assert.deepEqual(save!.params?.body, { text: "the answer", format: "markdown", pi: tag }, "the tag rides on the body: the server keeps and rebroadcasts a member it does not know");
+		assert.equal(post!.id?.split(".")[0], "audio-a487", "the note is the reply's audio operation under its key");
+		assert.deepEqual(
+			post!.params,
+			{ room_id: "general", reply_to: { message_id: "501" }, body: { embeds: [{ kind: "upload", title: "reply.mp3" }], pi: { seq: 487, part: "voice" } } },
+			"its own message, quoting the text rather than the question, tagged as the voice under the same number",
+		);
+		assert.equal(h.server.made.size, 2, "the message that showed the run is the text; the note is the only other");
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("textFirstThenVoice: a voice note whose audio is refused is retried, never turned into text — and the text already out is not posted again", async () => {
+	const undo = fakeFfmpeg("cat > /dev/null\nprintf MP3DATA");
+	try {
+		const h = harness({ server: fakeApron({ noLiveText: true, refuseUpload: true }) });
+		await h.start();
+		const text: OutboundReply = { text: "the answer", audio: null, key: "a487", replyTo: "1797550178580", tag: { seq: 487, part: "text", voice: "pending" } };
+		const note: OutboundReply = { ...text, audio: wav(), tag: { seq: 487, part: "voice" } };
+		await h.transport.deliver("general", text);
+		await assert.rejects(h.transport.deliver("general", note), /refused the voice note's audio/, "a failed note is the sweep's to retry");
+		await h.transport.deliver("general", text); // the retry comes back to the reply, text first
+		assert.equal(h.server.sockets[0]!.requests("message").length, 2, "the text once and the note once: no copy of the text, on its own or on the note");
+		assert.equal(h.server.made.get("501")!.text, "the answer");
+		assert.equal(h.server.made.get("502")!.text, undefined, "the note stayed a note");
+
+		// A note whose upload expired unwritten fails for good the same way: nothing else is put on it.
+		const gone = harness({ server: fakeApron({ noLiveText: true, expireUpload: true }) });
+		await gone.start();
+		await gone.transport.deliver("general", text);
+		await assert.rejects(gone.transport.deliver("general", note), /connection lost/, "the write's answer was lost");
+		await assert.rejects(gone.transport.deliver("general", note), /no longer writable/);
+		assert.equal(gone.server.made.get("502")!.text, undefined);
+		await gone.transport.stop();
+		await h.transport.stop();
+	} finally {
+		undo();
+	}
+});
+
+test("textFirstThenVoice: a tagged notice carries its tag, and nothing else changes for an untagged channel", async () => {
+	const h = harness();
+	await h.start();
+	await h.transport.send("general", "run ended without an answer: model_error", { key: "u9", replyTo: "1797550178580", tag: { seq: 9, part: "text", voice: "none" } });
+	const [post] = h.server.sockets[0]!.requests("message");
+	assert.deepEqual(post!.params?.body, { text: "run ended without an answer: model_error", format: "markdown", pi: { seq: 9, part: "text", voice: "none" } });
+	await h.transport.stop();
 });
 
 test("liveReply: a text reply, a run that ended without an answer, and a failed turn's error each settle the live message as text", async () => {

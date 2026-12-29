@@ -250,7 +250,8 @@ processes outright.
   decisions and traps behind them. Read it before changing code.
 - `TODO.md` — what is done, what is open, and what is not verified yet.
 - `runbooks/` — the Discord token walkthrough, the voice server install, the
-  wallet smoke test.
+  wallet smoke test, and the Apron client spec for text-then-voice replies
+  (`APRON_TEXT_THEN_VOICE_CLIENT.md`).
 - `FUTURE_CONSIDERATIONS_FOR_MESSAGING_ADAPTERS.md` — what adopting a second
   chat platform would take, and in what order.
 - `bun run test` (unit), `bun run test:e2e` (the live path against fakes), `bun run fakes` (those fakes on their own, to run the bot with no real server);

@@ -230,6 +230,8 @@ export class ApronTransport implements Transport {
 	private readonly handedOver = new Set<string>();
 	/** The agent's own messages by id and their text ("" for audio), so a reaction on one can say what it was put on. */
 	private readonly mine = new Map<string, string>();
+	/** By a reply's key, the message carrying its text — the one its voice note quotes. Only a text a voice will follow is kept. */
+	private readonly texts = new Map<string, string>();
 	private pingTimer: ReturnType<typeof setInterval> | undefined;
 	private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Each room's typing indicator: on while a turn runs there, sent again every few seconds (src/transport/typing.ts). */
@@ -314,14 +316,34 @@ export class ApronTransport implements Transport {
 		return this.uploads;
 	}
 
-	async send(chatId: string, text: string, reply?: Pick<OutboundReply, "key" | "replyTo">): Promise<void> {
+	/** The reply's text settles the live message at once; the voice note follows as its own message. */
+	readonly textFirstThenVoice = true;
+
+	async send(chatId: string, text: string, reply?: Pick<OutboundReply, "key" | "replyTo" | "tag">): Promise<void> {
 		const open = this.take(chatId, reply?.key);
 		if (open) {
 			// The room's live message becomes this text: a run that ended without an answer, or the error of a failed turn.
-			await this.keepText(chatId, { ...reply, text }, open.messageId);
+			if (await this.keepText(chatId, { ...reply, text }, open.messageId)) this.textSettled(reply, open.messageId);
 			return;
 		}
-		await this.request("message", { ...this.addressing(chatId, reply), body: { text: this.redact(text), format: "markdown" } }, reply?.key);
+		const posted = await this.request<PostResult>("message", { ...this.addressing(chatId, reply), body: this.tagged(reply, { text: this.redact(text), format: "markdown" }) }, reply?.key);
+		this.textSettled(reply, posted.message_id);
+	}
+
+	/**
+	 * The body of a tagged reply's message (`OutboundReply.tag`, a textFirstThenVoice channel's):
+	 * what a client pairs a reply's text with its voice note by. Apron keeps and rebroadcasts the
+	 * members of a body it does not know, so this needs nothing of the server.
+	 */
+	private tagged(reply: Pick<OutboundReply, "tag"> | undefined, body: Record<string, unknown>): Record<string, unknown> {
+		return reply?.tag ? { ...body, pi: reply.tag } : body;
+	}
+
+	/** A reply whose voice will follow: the message its text landed on, for the voice note to quote. */
+	private textSettled(reply: Pick<OutboundReply, "key" | "tag"> | undefined, messageId: string | undefined): void {
+		if (reply?.tag?.part !== "text" || reply.tag.voice !== "pending" || !reply.key || !messageId) return;
+		this.texts.set(reply.key, messageId);
+		if (this.texts.size > OWN_MESSAGES_KEPT) this.texts.delete(this.texts.keys().next().value!);
 	}
 
 	/**
@@ -469,12 +491,15 @@ export class ApronTransport implements Transport {
 	 */
 	async deliver(chatId: string, reply: OutboundReply): Promise<void> {
 		const { text, audio } = reply;
+		// A text a voice follows, delivered again, is already out: the sweep retries a reply whose voice
+		// note failed, and the text's first settle was a save, which a post would not dedupe against.
+		if (reply.tag?.part === "text" && reply.key && this.texts.has(reply.key)) return;
 		const open = this.take(chatId, reply.key);
 		if (open) {
 			// The room's live message becomes the reply: a save that leaves its trace out and carries the voice instead.
 			try {
 				if (audio && this.uploads) return await this.voiceReply(chatId, reply, open.messageId);
-				await this.keepText(chatId, reply, open.messageId);
+				if (await this.keepText(chatId, reply, open.messageId)) this.textSettled(reply, open.messageId);
 				return;
 			} catch (error) {
 				await this.abandon(chatId, open, `it could not take its reply: ${error instanceof Error ? error.message : error}`);
@@ -495,6 +520,9 @@ export class ApronTransport implements Transport {
 	 */
 	private async voiceReply(chatId: string, reply: OutboundReply, messageId?: string): Promise<void> {
 		const { text, audio, key } = reply;
+		// The voice note of a reply whose text is already out (a textFirstThenVoice channel): it quotes
+		// that text, and nothing of it falls back to text — the reply is on the record; this is owed audio.
+		const note = reply.tag?.part === "voice";
 		let bytes = audio!.data;
 		let type = audio!.mimeType;
 		let name = audio!.name;
@@ -507,7 +535,11 @@ export class ApronTransport implements Transport {
 		}
 		const posted = await this.request<PostResult>(
 			"message",
-			{ ...(messageId ? { message_id: messageId } : {}), ...this.addressing(chatId, reply), body: { embeds: [{ kind: "upload", title: name }] } },
+			{
+				...(messageId ? { message_id: messageId } : {}),
+				...this.addressing(chatId, note && key ? { ...reply, replyTo: this.texts.get(key) ?? reply.replyTo } : reply),
+				body: this.tagged(reply, { embeds: [{ kind: "upload", title: name }] }),
+			},
 			key && `audio-${key}`,
 			text,
 		);
@@ -515,6 +547,12 @@ export class ApronTransport implements Transport {
 		const writeUrl = posted.embeds?.[0]?.write_url;
 		if (!writeUrl) {
 			if (!key) throw new Error("Apron took the message but returned no upload URL for its audio");
+			if (note) {
+				// The note is owed its audio and nothing else: either it landed, or the upload is no longer
+				// writable and the sweep retries a reply whose voice will not come.
+				if (await this.settled(chatId, posted.message_id)) return;
+				throw new Error("Apron took the voice note but its upload is no longer writable");
+			}
 			// A repeat the server already answered. The message is usually settled — the audio landed, or an
 			// earlier attempt put the text there. If the upload expired unwritten, settle it now.
 			if (!(await this.settled(chatId, posted.message_id))) await this.keepText(chatId, reply, posted.message_id);
@@ -530,6 +568,12 @@ export class ApronTransport implements Transport {
 			throw error;
 		}
 		if (response.ok) return;
+		if (note) {
+			// Nothing to keep as text: the reply's text is already out. The message stays for the sweep's
+			// retry — the server hands the same write URL back while the upload is pending.
+			// shortcut: given up after its retries, the empty note stays in the room; remove it when that shows.
+			throw new Error(`Apron refused the voice note's audio (HTTP ${response.status} ${(await response.text()).slice(0, 200)})`);
+		}
 		console.error(`[apron] audio refused (HTTP ${response.status} ${(await response.text()).slice(0, 200)}); keeping the reply as text`);
 		await this.keepText(chatId, reply, posted.message_id);
 	}
@@ -539,12 +583,13 @@ export class ApronTransport implements Transport {
 	 * `edit` takes a save. One without it gets the text as its own message first, and only then has the
 	 * empty post removed — never the other way round, or a crash between the two would lose the reply.
 	 */
-	private async keepText(chatId: string, reply: OutboundReply, messageId: string): Promise<void> {
-		const saved = await this.request("message", { message_id: messageId, ...this.addressing(chatId, reply), body: { text: this.redact(reply.text), format: "markdown" } }, reply.key && `text-${reply.key}`)
+	private async keepText(chatId: string, reply: OutboundReply, messageId: string): Promise<boolean> {
+		const saved = await this.request("message", { message_id: messageId, ...this.addressing(chatId, reply), body: this.tagged(reply, { text: this.redact(reply.text), format: "markdown" }) }, reply.key && `text-${reply.key}`)
 			.then(() => true, () => false);
-		if (saved) return;
+		if (saved) return true;
 		await this.send(chatId, reply.text, reply);
 		await this.request("message", { message_id: messageId, room_id: chatId, deleted: true }, reply.key && `drop-${reply.key}`).catch(() => {});
+		return false;
 	}
 
 	/**
@@ -594,7 +639,7 @@ export class ApronTransport implements Transport {
 	 * channel, what it answers. Apron message ids are the log positions of their creation — digits — so
 	 * a folded batch ("first..last"), or a message of another channel, is not quoted.
 	 */
-	private addressing(chatId: string, reply?: Pick<OutboundReply, "key" | "replyTo">): { room_id: string; reply_to?: { message_id: string } } {
+	private addressing(chatId: string, reply?: Pick<OutboundReply, "key" | "replyTo" | "tag">): { room_id: string; reply_to?: { message_id: string } } {
 		return { room_id: chatId, ...(reply?.replyTo && /^\d+$/.test(reply.replyTo) ? { reply_to: { message_id: reply.replyTo } } : {}) };
 	}
 

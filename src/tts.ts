@@ -141,6 +141,17 @@ export class PocketTts {
 		});
 	}
 
+	/**
+	 * Whether `speak` would try at all — the gate and the speakable text decide before any request.
+	 * Says so when it would not, in `speak`'s words: a textFirstThenVoice channel gates here, and
+	 * never reaches `speak`, so without this a reply without its voice would be a silent one.
+	 */
+	wouldSpeak(text: string): boolean {
+		const gate = voiceGate(text, this.maxChars);
+		if (gate) console.debug(`[tts] reply gated from voice: ${gate}`);
+		return gate === null && speakable(text) !== "";
+	}
+
 	/** Speech for `text`, verbatim bytes. `null` when the gate, the service, or the cap says no. */
 	async speak(text: string): Promise<VoiceAudio | null> {
 		const speech = speakable(text);

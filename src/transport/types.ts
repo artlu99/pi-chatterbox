@@ -83,6 +83,14 @@ export interface InboundMessage {
 }
 
 /**
+ * What a message is of a reply whose text and voice go out separately (`Transport.textFirstThenVoice`,
+ * Apron alone), as the channel writes it on the message for a client that pairs the two: both
+ * carry the reply's `seq` — the journal submission id, durable and increasing, so a voice note
+ * delayed by retries is still placed — and the text says whether a voice will follow.
+ */
+export type ReplyTag = { readonly seq: number; readonly part: "text"; readonly voice: "pending" | "none" } | { readonly seq: number; readonly part: "voice" };
+
+/**
  * A reply on its way out, as far as the core knows it. The channel decides the shape it takes.
  */
 export interface OutboundReply {
@@ -100,6 +108,8 @@ export interface OutboundReply {
 	 * channel cannot place must never cost the reply.
 	 */
 	replyTo?: string;
+	/** Set only by the core, only for a `textFirstThenVoice` channel; the others ignore it. */
+	tag?: ReplyTag;
 }
 
 /**
@@ -128,6 +138,11 @@ export interface Transport {
 	readonly context?: string;
 	/** Whether the channel can carry a voice reply at all. False: every reply goes out as text, whatever audio it has. */
 	readonly voice: boolean;
+	/**
+	 * Whether the reply's text settles at once, the voice note following as its own message once
+	 * synthesized. False (the default): the voice carries the reply, the text only as its fallback.
+	 */
+	readonly textFirstThenVoice?: boolean;
 	/** Connect and start delivering inbound messages to the handler. `onEnd` fires when the transport's input ends for good. */
 	start(onMessage: (msg: InboundMessage) => Promise<void>, onEnd?: () => void): Promise<void>;
 	/**
@@ -135,7 +150,7 @@ export interface Transport {
 	 * called multiple times per run. `reply` is passed when the text is a reply, so a channel that
 	 * can quote or deduplicate can; it rejects when the message did not go out.
 	 */
-	send(chatId: string, text: string, reply?: Pick<OutboundReply, "key" | "replyTo">): Promise<void>;
+	send(chatId: string, text: string, reply?: Pick<OutboundReply, "key" | "replyTo" | "tag">): Promise<void>;
 	/**
 	 * Settle a reply in this chat in whatever shape the channel can: its voice if there is audio and
 	 * the channel carries it, else its text — never nothing, unless the channel itself is broken,
